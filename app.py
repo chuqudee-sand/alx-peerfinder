@@ -10,8 +10,9 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 import pandas as pd
-import boto3
-from botocore.exceptions import ClientError
+import psycopg2
+import psycopg2.extras
+import psycopg2.pool
 import logging
 from dotenv import load_dotenv
 from googleapiclient.discovery import build
@@ -40,19 +41,10 @@ if not SECRET_KEY:
     SECRET_KEY = secrets.token_hex(32)
 app.secret_key = SECRET_KEY
 
-AWS_ACCESS_KEY_ID = os.environ.get('AWS_ACCESS_KEY_ID')
-AWS_SECRET_ACCESS_KEY = os.environ.get('AWS_SECRET_ACCESS_KEY')
-AWS_DEFAULT_REGION = os.environ.get('AWS_DEFAULT_REGION')
-AWS_S3_BUCKET = os.environ.get('AWS_S3_BUCKET', 'alx-peerfinder-storage-bucket')
-
-s3 = boto3.client('s3', aws_access_key_id=AWS_ACCESS_KEY_ID, aws_secret_access_key=AWS_SECRET_ACCESS_KEY, region_name=AWS_DEFAULT_REGION)
-
-# === MASTER FILE NAMES (ALL VERTICALS SHARE THESE NOW) ===
-CSV_OBJECT_KEY = 'alx-master-peerfinder.csv'
-FEEDBACK_OBJECT_KEY = 'alx-master-feedback.csv'
-SESSION_FEEDBACK_OBJECT_KEY = 'alx-master-session_feedback.csv'
-NO_SHOW_OBJECT_KEY = 'alx-master-no_show.csv'
-UNPAIR_REASONS_KEY = 'alx-master-unpair_reasons.csv'
+# === DATABASE ===
+# Postgres (Supabase). Set DATABASE_URL in Render to the Supabase *Session pooler* connection string
+# for the dedicated `peerfinder_app` role (Render is IPv4-only, so the direct db.<ref>.supabase.co
+# address will not connect).
 
 ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD')
 if not ADMIN_PASSWORD:
@@ -111,14 +103,18 @@ def validate_registration(data):
          errors.append("A pseudonym is required for volunteers")
     return errors
 
+
 # FIX #10: Use functools.wraps so Flask can correctly name each endpoint function
 def api_wrapper(f):
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
         try: return f(*args, **kwargs)
-        except ClientError: return jsonify({"success": False, "error": "Database connection failed (S3)"}), 503
-        except pd.errors.EmptyDataError: return jsonify({"success": False, "error": "Data file is empty or corrupted"}), 500
-        except Exception as e: return jsonify({"success": False, "error": f"Server Error: {str(e)}"}), 500
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+            logger.error(f"Database connection failed: {e}")
+            return jsonify({"success": False, "error": "Database connection failed"}), 503
+        except Exception as e:
+            logger.exception("Unhandled server error")
+            return jsonify({"success": False, "error": f"Server Error: {str(e)}"}), 500
     return wrapper
 
 def get_gmail_service(program_name):
@@ -292,60 +288,9 @@ def notify_group_match(df, group_id, new_member_id=None):
         try: send_email(current_user['email'], "You've been matched! 🎉", body, current_user['program'], is_html=True)
         except Exception: pass
 
-REQUIRED_COLUMNS = [
-    'id', 'name', 'phone', 'email', 'country', 'language', 'program', 'course', 'learning_preferences', 'availability',
-    'match_preference', 'connection_type', 'timestamp', 'matched', 'group_id', 'unpair_reason', 'matched_timestamp',
-    'match_attempted', 'volunteer_capacity', 'meeting_preference', 'timezone', 'group_size', 'pseudonym', 'current_load',
-    'consent_given', 'consent_at'
-]
-
 def clean_boolean(val):
     if pd.isna(val): return False
     return str(val).strip().upper() in ['TRUE', '1', 'YES', 'T']
-
-def download_csv(key=CSV_OBJECT_KEY):
-    try:
-        obj = s3.get_object(Bucket=AWS_S3_BUCKET, Key=key)
-        df = pd.read_csv(io.StringIO(obj['Body'].read().decode('utf-8')))
-        if key == CSV_OBJECT_KEY:
-            for col in REQUIRED_COLUMNS:
-                if col not in df.columns:
-                    df[col] = False if col in ['matched', 'match_attempted'] else 0 if col == 'current_load' else ''
-
-            str_cols = ['id', 'name', 'phone', 'email', 'country', 'program', 'course', 'availability', 'connection_type', 'group_id', 'match_preference', 'learning_preferences', 'unpair_reason', 'timestamp', 'matched_timestamp', 'timezone', 'meeting_preference', 'volunteer_capacity', 'group_size', 'pseudonym', 'consent_at']
-            for c in str_cols:
-                if c in df.columns: df[c] = df[c].astype(str).str.replace(r'\.0$', '', regex=True).str.replace(r'\s+', ' ', regex=True).str.strip().replace('nan', '')
-
-            if 'matched' in df.columns: df['matched'] = df['matched'].apply(clean_boolean)
-            if 'match_attempted' in df.columns: df['match_attempted'] = df['match_attempted'].apply(clean_boolean)
-            if 'consent_given' in df.columns: df['consent_given'] = df['consent_given'].apply(clean_boolean)
-            # Collapsed the old 4-tier preference system to 3 (Buffer already covers
-            # everything Timezone did — same_tz implies within_buffer). Normalize any
-            # legacy 'Timezone' rows so old registrants keep their existing pool, not a
-            # silent upgrade to 'Global'.
-            if 'match_preference' in df.columns:
-                df['match_preference'] = df['match_preference'].apply(
-                    lambda v: 'Buffer' if normalize_str(v) == 'timezone' else v
-                )
-            if 'email' in df.columns: df['email'] = df['email'].str.lower()
-        return df
-    except ClientError:
-        if key == CSV_OBJECT_KEY:
-            return pd.DataFrame(columns=REQUIRED_COLUMNS)
-        elif key == FEEDBACK_OBJECT_KEY:
-            return pd.DataFrame(columns=['id', 'rating', 'comment', 'timestamp'])
-        elif key == SESSION_FEEDBACK_OBJECT_KEY:
-             return pd.DataFrame(columns=['id', 'timestamp', 'email', 'program', 'course', 'role', 'volunteer_email', 'session_happened', 'ghoster_emails', 'rematch_request', 'overall_rating', 'progress', 'feedback_details'])
-        elif key == UNPAIR_REASONS_KEY:
-             return pd.DataFrame(columns=['timestamp', 'user_id', 'email', 'program', 'course', 'reason', 'ghoster_email'])
-        elif key == NO_SHOW_OBJECT_KEY:
-             return pd.DataFrame(columns=['timestamp', 'reporter', 'ghoster'])
-        return pd.DataFrame()
-
-def upload_csv(df, key=CSV_OBJECT_KEY):
-    csv_buffer = io.StringIO()
-    df.to_csv(csv_buffer, index=False)
-    s3.put_object(Bucket=AWS_S3_BUCKET, Key=key, Body=csv_buffer.getvalue(), ContentType='text/csv')
 
 def normalize_str(val):
     if pd.isna(val) or val is None: return ""
@@ -494,7 +439,10 @@ def perform_matching(df, user_id):
         ]
 
         for existing_gid, grp_members in existing_members_df.groupby('group_id'):
-            if len(grp_members) >= target_size:
+            # Use the group's real size, not just the members inside the relaxed course window
+            # (otherwise a full group whose members sit outside the window looks like it has room).
+            real_size = int(grp_members['_group_total'].iloc[0]) if '_group_total' in grp_members.columns else len(grp_members)
+            if max(real_size, len(grp_members)) >= target_size:
                 continue  # This group is already full
             # User must be compatible with every existing member in the group
             if all(check_compatibility(user.to_dict(), row.to_dict()) for _, row in grp_members.iterrows()):
@@ -597,11 +545,308 @@ def perform_matching(df, user_id):
 
     return df, updated, gid, joined_existing
 
+# =====================================================================
+# === POSTGRES DATA LAYER (replaces the S3 / CSV storage) ============
+# =====================================================================
+# Design notes
+#  * Every state-changing request runs in ONE transaction and first takes a
+#    per-program advisory lock (pg_advisory_xact_lock). That is what replaces the
+#    old "download whole CSV -> change it -> upload whole CSV" cycle, which could
+#    silently overwrite other people's registrations when two requests overlapped.
+#  * The proven matching code below is unchanged: for each request we load a small
+#    "working set" of rows into a DataFrame in the SAME shape the CSV used
+#    (same column names / values), run perform_matching(), then write back only
+#    the rows that changed.
+#  * Emails are always sent AFTER the transaction commits, never while holding a lock.
+
+import contextlib
+
+DATABASE_URL = os.environ.get('DATABASE_URL') or os.environ.get('SUPABASE_DB_URL')
+DB_POOL_MAX = int(os.environ.get('DB_POOL_MAX', '8'))
+if not DATABASE_URL:
+    logger.critical("DATABASE_URL is not set — every database route will fail with a 503 until it is.")
+
+_pool = None
+_pool_lock = threading.Lock()
+# psycopg2's pool raises immediately when it runs out of connections instead of waiting.
+# This gate makes extra requests queue up (up to 25s) rather than fail with a 500 during a burst.
+_pool_gate = threading.BoundedSemaphore(DB_POOL_MAX)
+
+def _get_pool():
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = psycopg2.pool.ThreadedConnectionPool(1, DB_POOL_MAX, DATABASE_URL, connect_timeout=10)
+        return _pool
+
+def _checkout():
+    """Get a live connection; throw away any the pooler has silently closed (idle timeout)."""
+    pool = _get_pool()
+    for _ in range(3):
+        conn = pool.getconn()
+        try:
+            if conn.closed: raise psycopg2.OperationalError("closed")
+            conn.autocommit = True
+            with conn.cursor() as c: c.execute("select 1")
+            conn.autocommit = False
+            return conn
+        except Exception:
+            pool.putconn(conn, close=True)
+    raise psycopg2.OperationalError("Could not get a healthy database connection")
+
+@contextlib.contextmanager
+def db_tx(*program_codes):
+    """
+    One transaction. Pass the program code(s) whose matching state this request will touch
+    and they are locked (in sorted order, so two requests can never deadlock each other).
+    """
+    pool = _get_pool()
+    if not _pool_gate.acquire(timeout=25):
+        raise psycopg2.OperationalError("Database is busy — too many requests waiting for a connection")
+    conn = None
+    ok = False
+    try:
+        conn = _checkout()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute("set local search_path = peerfinder, public")
+        # Stay under Render's ~30s request limit: give up on a lock / statement instead of hanging forever.
+        cur.execute("set local lock_timeout = '20s'")
+        cur.execute("set local statement_timeout = '25s'")
+        for code in sorted({c for c in program_codes if c}):
+            cur.execute("select pg_advisory_xact_lock(hashtext(%s))", ('peerfinder:program:' + str(code),))
+        yield cur
+        conn.commit()
+        ok = True
+    except Exception:
+        try:
+            if conn is not None: conn.rollback()
+        except Exception: pass
+        raise
+    finally:
+        if conn is not None:
+            pool.putconn(conn, close=(not ok and conn.closed != 0))
+        _pool_gate.release()
+
+def run_after_commit(jobs):
+    """jobs = list of (callable, args). A failing email never breaks the request."""
+    for fn, args in jobs:
+        try: fn(*args)
+        except Exception as e: logger.error(f"post-commit job failed: {e}")
+
+# Columns, in the order the old peer_data.csv had them (used by the admin CSV download).
+LEGACY_COLUMNS = [
+    'id', 'timestamp', 'name', 'email', 'phone', 'gender', 'country', 'timezone', 'language', 'program', 'course',
+    'connection_type', 'match_preference', 'availability', 'meeting_preference', 'learning_preferences', 'group_size',
+    'volunteer_capacity', 'current_load', 'matched', 'group_id', 'match_attempted', 'unpair_reason', 'matched_timestamp',
+    'pseudonym', 'consent_given', 'consent_at'
+]
+
+# One registration, shaped exactly like a row of the old CSV.
+LEGACY_SELECT = """
+select r.id::text as id, r.registered_at, r.last_activity_at,
+       r.name, r.email, r.phone, coalesce(r.gender,'') as gender, coalesce(r.country,'') as country,
+       coalesce(r.timezone,'') as timezone, coalesce(r.language,'') as language,
+       p.code as program, c.label as course, r.connection_type::text as connection_type,
+       initcap(r.match_preference::text) as match_preference, coalesce(r.availability,'') as availability,
+       coalesce(r.meeting_preference,'') as meeting_preference, coalesce(r.learning_preferences,'') as learning_preferences,
+       coalesce(r.group_size::text,'') as group_size, r.volunteer_capacity::text as volunteer_capacity,
+       r.current_load, r.matched, coalesce(g.public_id,'') as group_id, r.matched_at, r.match_attempted,
+       coalesce(r.unpair_reason,'') as unpair_reason, coalesce(r.pseudonym,'') as pseudonym,
+       r.consent_given, r.consent_at,
+       (select count(*) from registrations x where x.group_id = r.group_id) as group_total
+from registrations r
+join programs p on p.id = r.program_id
+join courses  c on c.id = r.course_id
+left join groups g on g.id = r.group_id
+"""
+
+def _iso(v):
+    return v.isoformat() if v is not None else ''
+
+def rows_to_df(rows):
+    cols = ['id', 'name', 'phone', 'email', 'country', 'language', 'program', 'course', 'learning_preferences', 'availability',
+            'match_preference', 'connection_type', 'timestamp', 'matched', 'group_id', 'unpair_reason', 'matched_timestamp',
+            'match_attempted', 'volunteer_capacity', 'meeting_preference', 'timezone', 'group_size', 'pseudonym',
+            'current_load', 'consent_given', 'consent_at', 'gender', 'registered_at', '_group_total']
+    out = []
+    for r in rows:
+        d = dict(r)
+        d['timestamp'] = _iso(d.pop('last_activity_at'))
+        d['registered_at'] = _iso(d['registered_at'])
+        d['matched_timestamp'] = _iso(d.pop('matched_at'))
+        d['consent_at'] = _iso(d['consent_at'])
+        d['_group_total'] = int(d.pop('group_total') or 0)
+        out.append(d)
+    df = pd.DataFrame(out, columns=cols)
+    if df.empty:
+        df = df.astype({'matched': bool, 'match_attempted': bool, 'consent_given': bool, 'current_load': int, '_group_total': int})
+    return df.reset_index(drop=True)
+
+def fetch_df(cur, where="", params=None, order="order by r.registered_at, r.id"):
+    cur.execute(LEGACY_SELECT + (" where " + where if where else "") + " " + order, params or {})
+    return rows_to_df(cur.fetchall())
+
+def load_working_set(cur, program_code):
+    """
+    Everything perform_matching() can possibly look at for one program:
+      - every unmatched registration (the pool)
+      - every volunteer, plus everyone in a volunteer's group (capacity counting)
+      - every member of a find/group group that is NOT yet full (groups a newcomer could join)
+    Matched rows in full, finished groups are deliberately left out — that is most of the table.
+    """
+    return fetch_df(cur, """
+        p.code = %(p)s and (
+            r.matched = false
+            or r.connection_type = 'offer'
+            or r.group_id in (
+                select x.group_id from registrations x join programs xp on xp.id = x.program_id
+                where xp.code = %(p)s and x.matched and x.connection_type = 'offer' and x.group_id is not null)
+            or r.group_id in (
+                select x.group_id from registrations x join programs xp on xp.id = x.program_id
+                where xp.code = %(p)s and x.matched and x.connection_type in ('find','group') and x.group_id is not null
+                group by x.group_id having count(*) < max(coalesce(x.group_size, 2)))
+        )""", {'p': program_code})
+
+def get_group_df(cur, public_group_id):
+    return fetch_df(cur, "g.public_id = %s", (public_group_id,))
+
+def program_codes_for(cur, *, ids=(), emails=()):
+    """Which programs do these registrations belong to? (used to know what to lock)"""
+    cur.execute("set local search_path = peerfinder, public")
+    cur.execute("""select distinct p.code from registrations r join programs p on p.id = r.program_id
+                   where r.id::text = any(%s) or r.email = any(%s)""", (list(ids), [e.lower() for e in emails]))
+    return [r['code'] for r in cur.fetchall()]
+
+def quick_read(fn):
+    """Run a read-only callable(cur) in its own short transaction."""
+    with db_tx() as cur:
+        return fn(cur)
+
+def parse_course_label(label):
+    """'VA-3: VA Tech Tools' -> ('VA', 3, 'VA Tech Tools'); None if it isn't a proper course string."""
+    m = re.match(r'^([A-Za-z]+)-(\d+):\s*(.+)$', str(label or '').strip())
+    return (m.group(1), int(m.group(2)), m.group(3).strip()) if m else None
+
+def resolve_course(cur, program_code, course_label):
+    """
+    Returns (program_id, course_id, canonical_label) or raises ValueError.
+    Unknown-but-well-formed courses (e.g. a new course added to the frontend dropdown) are created
+    on the fly; malformed strings (like the old stray 'Cohort 12') are rejected.
+    """
+    parsed = parse_course_label(course_label)
+    if not parsed: raise ValueError(f"Invalid course: {course_label!r}")
+    prefix, num, title = parsed
+    if prefix.upper() != str(program_code).upper(): raise ValueError(f"Course {course_label!r} does not belong to program {program_code}")
+    cur.execute("select id from programs where code = %s", (program_code,))
+    prog = cur.fetchone()
+    if not prog: raise ValueError(f"Unknown program {program_code}")
+    cur.execute("""insert into courses (program_id, course_number, title, label) values (%s, %s, %s, %s)
+                   on conflict (program_id, course_number) do nothing""", (prog['id'], num, title, str(course_label).strip()))
+    cur.execute("select id, label from courses where program_id = %s and course_number = %s", (prog['id'], num))
+    c = cur.fetchone()
+    return prog['id'], c['id'], c['label']
+
+def new_public_group_id(kind='auto'):
+    return {'auto': 'group-', 'manual': 'group-manual-', 'random': 'group-random-'}[kind] + str(uuid.uuid4())
+
+def formation_method_of(public_id):
+    s = str(public_id)
+    return 'manual' if s.startswith('group-manual-') else 'random' if s.startswith('group-random-') else 'auto'
+
+def refresh_group_status(cur, group_uuids):
+    group_uuids = [g for g in set(group_uuids) if g]
+    if not group_uuids: return
+    cur.execute("""
+        update groups g set status = case
+            when n.cnt = 0 then 'dissolved'::group_status
+            when n.cnt >= g.target_size then 'full'::group_status
+            else 'forming'::group_status end
+        from (select gg.id, (select count(*) from registrations r where r.group_id = gg.id) as cnt
+              from groups gg where gg.id = any(%s::uuid[])) n
+        where g.id = n.id""", (group_uuids,))
+
+TRACKED = ['matched', 'group_id', 'matched_timestamp', 'unpair_reason', 'current_load', 'match_attempted', 'timestamp']
+
+def apply_changes(cur, before, after):
+    """
+    Write back whatever perform_matching() (or the leave-group logic) changed in the DataFrame.
+    `before`/`after` are the same frame before/after, matched on id. Creates group rows for any
+    brand-new group ids. Returns the set of public group ids that were touched.
+    """
+    if after.empty: return set()
+    b = before.set_index('id')
+    a = after.set_index('id')
+    touched_public = set()
+    changed = []
+    for rid in a.index:
+        if rid not in b.index: continue
+        diff = any(str(a.at[rid, c]) != str(b.at[rid, c]) for c in TRACKED)
+        if diff: changed.append(rid)
+    if not changed: return set()
+
+    wanted = {a.at[rid, 'group_id'] for rid in changed if a.at[rid, 'group_id']}
+    old_groups = {b.at[rid, 'group_id'] for rid in changed if b.at[rid, 'group_id']}
+    touched_public |= wanted | old_groups
+
+    cur.execute("select public_id, id::text as id from groups where public_id = any(%s)", (list(wanted | old_groups),))
+    gmap = {r['public_id']: r['id'] for r in cur.fetchall()}
+
+    for pub in wanted - set(gmap):
+        members = after[after['group_id'] == pub]
+        first = members.iloc[0]
+        cur.execute("select id from programs where code = %s", (first['program'],))
+        prog_id = cur.fetchone()['id']
+        course_id = None
+        if members['course'].nunique() == 1:
+            cur.execute("select c.id from courses c where c.program_id = %s and c.label = %s", (prog_id, first['course']))
+            row = cur.fetchone(); course_id = row['id'] if row else None
+        try: target = max(int(float(x)) for x in members['group_size'] if str(x).strip() not in ('', 'nan'))
+        except ValueError: target = 2
+        cur.execute("""insert into groups (public_id, program_id, course_id, target_size, formation_method)
+                       values (%s, %s, %s, %s, %s) returning id::text""",
+                    (pub, prog_id, course_id, target, formation_method_of(pub)))
+        gmap[pub] = cur.fetchone()['id']
+
+    params = []
+    for rid in changed:
+        gid_pub = a.at[rid, 'group_id']
+        params.append((
+            bool(a.at[rid, 'matched']), gmap.get(gid_pub) if gid_pub else None,
+            str(a.at[rid, 'matched_timestamp'] or ''), str(a.at[rid, 'unpair_reason'] or ''),
+            int(a.at[rid, 'current_load'] or 0), bool(a.at[rid, 'match_attempted']),
+            str(a.at[rid, 'timestamp'] or ''), rid))
+    psycopg2.extras.execute_batch(cur, """
+        update registrations set matched = %s, group_id = %s::uuid,
+               matched_at = nullif(%s,'')::timestamptz, unpair_reason = nullif(%s,''),
+               current_load = %s, match_attempted = %s,
+               last_activity_at = coalesce(nullif(%s,'')::timestamptz, last_activity_at)
+        where id = %s::uuid""", params)
+    refresh_group_status(cur, list(gmap.values()))
+    return touched_public
+
+def delete_registrations(cur, ids):
+    ids = list(ids)
+    if not ids: return
+    cur.execute("select distinct group_id::text as g from registrations where id::text = any(%s) and group_id is not null", (ids,))
+    groups_hit = [r['g'] for r in cur.fetchall()]
+    cur.execute("delete from registrations where id::text = any(%s)", (ids,))
+    refresh_group_status(cur, groups_hit)
+
+def record_no_show(cur, reporter_email, ghoster_email, source_ref):
+    cur.execute("""insert into no_shows (reported_at, reporter_email, ghoster_email, source, source_ref)
+                   values (now(), %s, %s, 'live', %s) on conflict do nothing""",
+                (str(reporter_email or '').lower(), ghoster_email, str(source_ref)))
+
+
 # === ROUTES ===
 
 @app.route('/', methods=['GET'])
 @api_wrapper
-def health(): return jsonify({"status": "active", "version": "CA_Modular_SmartVacuum_v2"})
+def health(): return jsonify({"status": "active", "version": "CA_Modular_SmartVacuum_v3_postgres"})
+
+def _int_or(v, default):
+    try: return int(float(str(v).strip()))
+    except (TypeError, ValueError): return default
 
 @app.route('/api/register', methods=['POST'])
 @api_wrapper
@@ -619,78 +864,89 @@ def register():
     phone = data['phone'].strip()
     if not phone.startswith('+'): phone = '+' + phone.lstrip('+')
 
-    df = download_csv()
-    capacity_val = data.get('volunteer_capacity', '3') if data['connection_type'] == 'offer' else '0'
-
-    existing_mask = ((df['email'] == email) | (df['phone'] == phone)) & (df['connection_type'] == data['connection_type']) & (df['course'] == data['course'])
-    if not df[existing_mask].empty:
-        idx = existing_mask.idxmax()
-        existing = df.loc[idx]
-        return jsonify({"success": False, "is_duplicate": True, "user_id": str(existing['id']), "already_matched": bool(existing['matched'])})
-
+    conn_type = data['connection_type']
+    capacity = _int_or(data.get('volunteer_capacity', 3), 3) if conn_type == 'offer' else 0
+    pref = str(data.get('match_preference') or 'Global').strip().lower()
+    if pref == 'timezone': pref = 'buffer'          # legacy tier folded into Buffer
+    if pref not in ('global', 'country', 'buffer'): pref = 'global'
+    consent = clean_boolean(data.get('peer_supporter_consent', False))
+    support_type = 'official_volunteer' if conn_type == 'offer' else 'peer_supporter' if (consent and conn_type in ('find', 'group')) else 'learner'
     new_id = str(uuid.uuid4())
-    peer_supporter_consent = clean_boolean(data.get('peer_supporter_consent', False))
-    new_user = {
-        'id': new_id, 'name': data['name'], 'email': email, 'phone': phone,
-        'program': data['program'], 'course': data['course'], 'country': data.get('country', ''),
-        'language': data.get('language', ''), 'learning_preferences': data.get('learning_preferences', ''),
-        'availability': data.get('availability', ''),
-        'group_size': data.get('group_size', '2'),
-        'connection_type': data['connection_type'], 'match_preference': data.get('match_preference', 'Global'),
-        'timestamp': datetime.now(timezone.utc).isoformat(), 'matched': False, 'group_id': '', 'unpair_reason': '',
-        'matched_timestamp': '', 'match_attempted': False, 'volunteer_capacity': capacity_val,
-        'current_load': 0, 'meeting_preference': data.get('meeting_preference', 'All'), 'timezone': data.get('timezone', ''),
-        'pseudonym': data.get('pseudonym', ''),
-        'consent_given': peer_supporter_consent,
-        'consent_at': datetime.now(timezone.utc).isoformat() if peer_supporter_consent else ''
-    }
+    emails_to_send = []
+    notify_job = None
 
-    target_volunteer_id = data.get('target_volunteer_id')
-    if target_volunteer_id:
-         vol_idx = df.index[df['id'] == target_volunteer_id].tolist()
-         if vol_idx:
-             v_i = vol_idx[0]
-             if int(df.at[v_i, 'current_load'] or 0) < int(df.at[v_i, 'volunteer_capacity'] or 3):
-                  group_id = df.at[v_i, 'group_id']
-                  if not group_id or pd.isna(group_id):
-                       group_id = str(uuid.uuid4())
-                       df.at[v_i, 'group_id'] = group_id
-                       df.at[v_i, 'matched'] = True
-                       df.at[v_i, 'matched_timestamp'] = datetime.now(timezone.utc).isoformat()
+    with db_tx(data['program']) as cur:
+        try:
+            program_id, course_id, course_label = resolve_course(cur, data['program'], data.get('course'))
+        except ValueError as e:
+            return jsonify({"success": False, "error": str(e)}), 400
 
-                  new_user['matched'] = True
-                  new_user['group_id'] = group_id
-                  new_user['matched_timestamp'] = datetime.now(timezone.utc).isoformat()
-                  df.at[v_i, 'current_load'] = int(df.at[v_i, 'current_load'] or 0) + 1
+        # Duplicate check (same person + same kind of request + same course)
+        cur.execute("""select id::text as id, matched from registrations
+                       where (email = %s or phone = %s) and connection_type = %s::connection_type and course_id = %s
+                       order by registered_at limit 1""", (email, phone, conn_type, course_id))
+        existing = cur.fetchone()
+        if existing:
+            return jsonify({"success": False, "is_duplicate": True, "user_id": existing['id'], "already_matched": bool(existing['matched'])})
 
-                  df = pd.concat([df, pd.DataFrame([new_user])], ignore_index=True)
-                  upload_csv(df)
-                  notify_group_match(df, group_id)
-                  return jsonify({"success": True, "user_id": new_id})
+        cur.execute("""
+            insert into registrations (id, name, email, phone, country, language, learning_preferences, availability,
+                program_id, course_id, connection_type, match_preference, meeting_preference, timezone, group_size,
+                volunteer_capacity, current_load, pseudonym, support_type, consent_given, consent_at)
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::connection_type, %s::match_preference, %s, %s, %s,
+                    %s, 0, %s, %s::support_type, %s, case when %s then now() else null end)""",
+            (new_id, data['name'].strip(), email, phone, data.get('country', ''), data.get('language', ''),
+             data.get('learning_preferences', ''), data.get('availability', ''), program_id, course_id, conn_type, pref,
+             data.get('meeting_preference', 'All'), data.get('timezone', ''), _int_or(data.get('group_size', 2), 2),
+             capacity, (data.get('pseudonym') or None), support_type, consent, consent))
 
-    df = pd.concat([df, pd.DataFrame([new_user])], ignore_index=True)
-    # NOTE: perform_matching now returns a 4-tuple
-    df, updated, gid, joined_existing = perform_matching(df, new_id)
-    upload_csv(df)
-
-    if updated:
-        if joined_existing:
-            # User joined a pre-existing group: notify existing members + welcome the new user
-            notify_group_match(df, gid, new_member_id=new_id)
-        else:
-            # New group formed (may be incomplete for groups of 3/5 — banner handled inside)
-            notify_group_match(df, gid)
-    else:
-        wait_body = f"""<h2 style="color: #091F40; margin-top: 0;">You're in Queue! ⏳</h2>
+        # --- Marketplace: learner picked a specific volunteer ---
+        target_volunteer_id = data.get('target_volunteer_id')
+        if target_volunteer_id:
+            cur.execute("""select r.id::text as id, r.current_load, r.volunteer_capacity, r.group_id::text as group_id
+                           from registrations r where r.id::text = %s and r.connection_type = 'offer' and r.program_id = %s
+                           for update""", (str(target_volunteer_id), program_id))
+            vol = cur.fetchone()
+            if vol and vol['current_load'] < (vol['volunteer_capacity'] or 3):
+                if vol['group_id']:
+                    cur.execute("select public_id from groups where id = %s::uuid", (vol['group_id'],))
+                    public_gid = cur.fetchone()['public_id']; group_uuid = vol['group_id']
+                else:
+                    public_gid = new_public_group_id('auto')
+                    cur.execute("""insert into groups (public_id, program_id, course_id, target_size, formation_method)
+                                   values (%s, %s, null, %s, 'auto') returning id::text""",
+                                (public_gid, program_id, (vol['volunteer_capacity'] or 3) + 1))
+                    group_uuid = cur.fetchone()['id']
+                    cur.execute("update registrations set group_id = %s::uuid, matched = true, matched_at = now() where id = %s::uuid",
+                                (group_uuid, vol['id']))
+                cur.execute("update registrations set matched = true, group_id = %s::uuid, matched_at = now() where id = %s::uuid",
+                            (group_uuid, new_id))
+                cur.execute("update registrations set current_load = current_load + 1 where id = %s::uuid", (vol['id'],))
+                refresh_group_status(cur, [group_uuid])
+                grp_df = get_group_df(cur, public_gid)
+                notify_job = (notify_group_match, (grp_df, public_gid))
+                # (committed when the with-block exits)
+        if notify_job is None:
+            df = load_working_set(cur, data['program'])
+            before = df.copy()
+            df, updated, gid, joined_existing = perform_matching(df, new_id)
+            apply_changes(cur, before, df)
+            if updated:
+                grp_df = get_group_df(cur, gid)
+                notify_job = (notify_group_match, (grp_df, gid, new_id) if joined_existing else (grp_df, gid))
+            else:
+                wait_body = f"""<h2 style="color: #091F40; margin-top: 0;">You're in Queue! ⏳</h2>
         Hi <strong>{data['name']}</strong>,<br/><br/>Your request is currently in the queue.<br/>
         As soon as a suitable peer or group is available, you'll be matched and notified via email.<br/><br/>
         You can check your status anytime on the PeerFinder app using your Email Address.<br/>
         Best regards,<br/><strong>Peer Finder Team</strong>"""
-        send_email(email, "PeerFinder - Waiting to Be Matched ⏳", wait_body, data['program'], is_html=True)
+                emails_to_send.append((send_email, (email, "PeerFinder - Waiting to Be Matched ⏳", wait_body, data['program'], True)))
 
+    if notify_job: emails_to_send.append(notify_job)
+    run_after_commit(emails_to_send)
     return jsonify({"success": True, "user_id": new_id})
 
-# --- FIXED MARKETPLACE LOGIC ---
+# --- MARKETPLACE ---
 @app.route('/api/marketplace', methods=['GET'])
 @api_wrapper
 def marketplace():
@@ -698,51 +954,41 @@ def marketplace():
     course = request.args.get('course')
     course_num = get_course_num(course)
 
-    df = download_csv()
-    df_offers = df[(df['connection_type'] == 'offer') & (df['program'] == program)].copy()
-
-    if df_offers.empty:
-        return jsonify({'success': True, 'volunteers': []})
-
-    df_offers['course_level'] = df_offers['course'].apply(get_course_num)
-    df_valid = df_offers[df_offers['course_level'] >= course_num].copy()
-
-    df_valid['v_cap'] = pd.to_numeric(df_valid['volunteer_capacity'], errors='coerce').fillna(3)
-    df_valid['curr_l'] = pd.to_numeric(df_valid['current_load'], errors='coerce').fillna(0)
-
-    df_final = df_valid[df_valid['curr_l'] < df_valid['v_cap']].copy()
+    with db_tx() as cur:
+        cur.execute("""
+            select r.id::text as id, r.pseudonym, r.country, r.timezone, r.availability, r.language, c.label as course,
+                   r.volunteer_capacity as cap, r.current_load as load
+            from registrations r join programs p on p.id = r.program_id join courses c on c.id = r.course_id
+            where r.connection_type = 'offer' and p.code = %s and c.course_number >= %s and r.current_load < r.volunteer_capacity
+            order by r.registered_at""", (program, course_num))
+        rows = cur.fetchall()
 
     volunteers = []
-    for _, row in df_final.iterrows():
-        v_name = str(row.get('pseudonym', '')).strip()
-        if not v_name or v_name == 'nan':
-            v_name = f"Volunteer {str(row['id'])[:4]}"
-
+    for row in rows:
+        v_name = (row['pseudonym'] or '').strip() or f"Volunteer {row['id'][:4]}"
         volunteers.append({
-            'id': str(row['id']),
-            'name': v_name,
-            'country': str(row.get('country', 'Global')),
-            'timezone': str(row.get('timezone', 'UTC')),
-            'availability': str(row.get('availability', 'Flexible')),
-            'language': str(row.get('language', 'English')),
-            'course': str(row.get('course', '')),
-            'capacity': int(row['v_cap']),
-            'current_load': int(row['curr_l'])
+            'id': row['id'], 'name': v_name, 'country': row['country'] or 'Global', 'timezone': row['timezone'] or 'UTC',
+            'availability': row['availability'] or 'Flexible', 'language': row['language'] or 'English',
+            'course': row['course'], 'capacity': int(row['cap']), 'current_load': int(row['load'])
         })
-
     return jsonify({'success': True, 'volunteers': volunteers})
 
 @app.route('/api/status/<identifier>', methods=['GET'])
 @api_wrapper
 def status(identifier):
-    df = download_csv()
-    ident_lower = identifier.strip().lower()
-
-    user_requests = df[(df['id'] == identifier.strip()) | (df['email'].str.lower() == ident_lower)].sort_values(by='timestamp', ascending=False)
-    if user_requests.empty: return jsonify({"error": "Not found"}), 404
+    ident = identifier.strip()
+    with db_tx() as cur:
+        user_df = fetch_df(cur, "(r.id::text = %(i)s or r.email = %(e)s)", {'i': ident, 'e': ident.lower()},
+                           order="order by r.last_activity_at desc")
+        if user_df.empty: return jsonify({"error": "Not found"}), 404
+        group_ids = [g for g in user_df['group_id'].unique().tolist() if g]
+        groups = {}
+        for gid in group_ids:
+            g = get_group_df(cur, gid)
+            groups[gid] = g[['name', 'email', 'phone', 'connection_type', 'meeting_preference']].fillna("").to_dict('records')
 
     res_list = []
-    for _, u in user_requests.iterrows():
+    for _, u in user_df.iterrows():
         res = {
             "matched": bool(u['matched']),
             "user": {
@@ -753,14 +999,11 @@ def status(identifier):
             },
             "real_id": str(u['id'])
         }
-
         if bool(u['matched']) and u['group_id']:
-            grp = df[df['group_id'] == u['group_id']]
             # FIX #1: Include group_id so the frontend can build the correct Jitsi room URL
             res['group_id'] = str(u['group_id'])
-            res['group'] = grp[['name', 'email', 'phone', 'connection_type', 'meeting_preference']].fillna("").to_dict('records')
+            res['group'] = groups[u['group_id']]
         res_list.append(res)
-
     return jsonify(res_list)
 
 @app.route('/api/consent/peer-supporter', methods=['POST'])
@@ -772,22 +1015,18 @@ def set_peer_supporter_consent():
     if not user_id:
         return jsonify({"success": False, "error": "user_id is required"}), 400
 
-    df = download_csv()
-    idx = df.index[df['id'] == user_id].tolist()
-    if not idx:
-        return jsonify({"success": False, "error": "Registration not found"}), 404
-
-    # Peer-supporter consent only makes sense for people looking for a peer
-    # themselves (find/group) who are also willing to help someone else —
-    # official volunteers already opt in via the 'offer' registration itself.
-    conn_type = str(df.at[idx[0], 'connection_type'])
-    if conn_type not in ['find', 'group']:
-        return jsonify({"success": False, "error": "Peer-supporter consent isn't applicable to this registration type"}), 400
-
-    df.at[idx[0], 'consent_given'] = consent
-    df.at[idx[0], 'consent_at'] = datetime.now(timezone.utc).isoformat() if consent else ''
-    upload_csv(df)
-
+    with db_tx() as cur:
+        cur.execute("select connection_type::text as t from registrations where id::text = %s", (str(user_id),))
+        row = cur.fetchone()
+        if not row:
+            return jsonify({"success": False, "error": "Registration not found"}), 404
+        # Peer-supporter consent only makes sense for people looking for a peer themselves (find/group)
+        # who are also willing to help someone else — official volunteers already opt in via 'offer'.
+        if row['t'] not in ('find', 'group'):
+            return jsonify({"success": False, "error": "Peer-supporter consent isn't applicable to this registration type"}), 400
+        cur.execute("""update registrations set consent_given = %s, consent_at = case when %s then now() else null end,
+                              support_type = case when %s then 'peer_supporter' else 'learner' end::support_type
+                       where id::text = %s""", (consent, consent, consent, str(user_id)))
     return jsonify({"success": True, "consent_given": consent})
 
 AUTO_MATCH_STATUS = {"running": False, "last_started": None, "last_finished": None, "last_message": None}
@@ -796,10 +1035,13 @@ _auto_match_lock = threading.Lock()
 def _run_auto_match_queue_job():
     global AUTO_MATCH_STATUS
     try:
-        df = download_csv()
-        unmatched = df[df['matched'] == False]
+        with db_tx() as cur:
+            cur.execute("""select p.code, count(*) as n from registrations r join programs p on p.id = r.program_id
+                           where not r.matched group by p.code order by p.code""")
+            queue = cur.fetchall()
+        total_before = sum(r['n'] for r in queue)
 
-        if unmatched.empty:
+        if total_before == 0:
             AUTO_MATCH_STATUS.update({
                 "running": False,
                 "last_finished": datetime.now(timezone.utc).isoformat(),
@@ -807,31 +1049,37 @@ def _run_auto_match_queue_job():
             })
             return
 
-        total_before = len(unmatched)
-        groups_formed = []
-
-        for uid in unmatched['id'].tolist():
+        unique_groups = set()
+        for item in queue:
+            code = item['code']
             try:
-                current_check = df[df['id'] == uid]
-                if not current_check.empty and bool(current_check.iloc[0]['matched']): continue
-                # FIX C: wrapped in try/except — one bad row no longer aborts the entire queue
-                df, updated, gid, _ = perform_matching(df, uid)
-                if updated: groups_formed.append(gid)
+                notify_jobs = []
+                # One transaction per program: its lock is held only while this program is being matched.
+                with db_tx(code) as cur:
+                    df = load_working_set(cur, code)
+                    before = df.copy()
+                    unmatched_ids = df[df['matched'] == False].sort_values('registered_at')['id'].tolist()
+                    for uid in unmatched_ids:
+                        try:
+                            current_check = df[df['id'] == uid]
+                            if not current_check.empty and bool(current_check.iloc[0]['matched']): continue
+                            # FIX C: one bad row no longer aborts the entire queue
+                            df, updated, gid, _ = perform_matching(df, uid)
+                            if updated: unique_groups.add(gid); notify_jobs.append(gid)
+                        except Exception as e:
+                            logger.error(f"Auto-match skipped user {uid}: {e}")
+                            continue
+                    apply_changes(cur, before, df)
+                    notify_frames = [(get_group_df(cur, g), g) for g in dict.fromkeys(notify_jobs)]
+                for grp_df, g in notify_frames:
+                    try: notify_group_match(grp_df, g)
+                    except Exception as e: logger.error(f"Background email error for group {g}: {e}")
             except Exception as e:
-                logger.error(f"Auto-match skipped user {uid}: {e}")
-                continue
+                logger.error(f"Auto-match failed for program {code}: {e}")
 
-        upload_csv(df)
-        unique_groups = set(groups_formed)
-        pending_after = len(df[df['matched'] == False])
-
-        if unique_groups:
-            snapshot_df = df.copy()
-            for gid in unique_groups:
-                try:
-                    notify_group_match(snapshot_df, gid)
-                except Exception as e:
-                    logger.error(f"Background email error for group {gid}: {e}")
+        with db_tx() as cur:
+            cur.execute("select count(*) as n from registrations where not matched")
+            pending_after = cur.fetchone()['n']
 
         if not unique_groups:
             msg = (
@@ -844,17 +1092,11 @@ def _run_auto_match_queue_job():
                 f"Auto-match complete! Formed {len(unique_groups)} new group(s) from {total_before} queued learner(s). "
                 f"Match emails sent. {pending_after} learner(s) remain in queue."
             )
-
-        AUTO_MATCH_STATUS.update({
-            "running": False,
-            "last_finished": datetime.now(timezone.utc).isoformat(),
-            "last_message": msg
-        })
+        AUTO_MATCH_STATUS.update({"running": False, "last_finished": datetime.now(timezone.utc).isoformat(), "last_message": msg})
     except Exception as e:
         logger.error(f"Auto-match queue job failed: {e}")
         AUTO_MATCH_STATUS.update({
-            "running": False,
-            "last_finished": datetime.now(timezone.utc).isoformat(),
+            "running": False, "last_finished": datetime.now(timezone.utc).isoformat(),
             "last_message": f"Auto-match queue failed: {e}"
         })
 
@@ -864,12 +1106,8 @@ def auto_match_queue():
     data = request.get_json()
     if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
 
-    # FIX: run the whole job in a background thread and return immediately.
-    # Render's platform proxy kills requests around 30s regardless of the client's
-    # own timeout setting — with 200+ learners in the queue, the old synchronous
-    # version could blow past that, and the browser would see a raw "Network Error"
-    # instead of a real response. This also makes the route safe to call from a
-    # scheduled cron job, which needs the same fast response.
+    # Runs in a background thread and returns immediately (Render kills requests at ~30s).
+    # Safe to call from the scheduled GitHub Actions job.
     with _auto_match_lock:
         if AUTO_MATCH_STATUS["running"]:
             return jsonify({
@@ -896,7 +1134,7 @@ def auto_match_queue_status():
     if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
     return jsonify({"success": True, **AUTO_MATCH_STATUS})
 
-# --- FIXED UNPAIRING LOGIC ---
+# --- UNPAIRING LOGIC ---
 @app.route('/api/leave-group', methods=['POST'])
 @api_wrapper
 def leave_group():
@@ -912,242 +1150,199 @@ def leave_group():
     # FIX A: str(None) = 'none' which is truthy — use `or ''` to guard against null from JS
     raw_ghost = data.get('ghoster_email')
     ghoster_email = str(raw_ghost).strip().lower() if raw_ghost not in (None, '', 'null', 'None') else ''
+    ghost_flag = 'Ghosting' in reason and ghoster_email and '@' in ghoster_email
 
-    df = download_csv()
+    with db_tx() as cur:
+        involved = program_codes_for(cur, ids=[target_id], emails=[target_id] + ([ghoster_email] if ghost_flag else []))
+    jobs = []
 
-    # Locate the user by UUID or email
-    user_mask = df['id'] == target_id
-    if not user_mask.any():
-        user_mask = df['email'].str.lower() == target_id.lower()
-    if not user_mask.any():
-        return jsonify({"error": "User not found"}), 404
+    with db_tx(*involved) as cur:
+        # Locate the user by UUID or email
+        me = fetch_df(cur, "r.id::text = %s", (target_id,))
+        if me.empty:
+            me = fetch_df(cur, "r.email = %s", (target_id.lower(),))
+        if me.empty:
+            return jsonify({"error": "User not found"}), 404
+        user_row = me.iloc[0]
+        real_id = str(user_row['id'])
 
-    idx = df.index[user_mask][0]
-    user_row = df.loc[idx].copy()
+        # 1. Log the unpair reason
+        cur.execute("select p.id as pid, c.course_number from programs p, courses c where p.code = %s and c.label = %s and c.program_id = p.id",
+                    (user_row['program'], user_row['course']))
+        pc = cur.fetchone() or {}
+        cur.execute("""insert into unpair_reasons (created_at, user_id, email, program_id, course_number, reason, ghoster_email)
+                       values (now(), %s::uuid, %s, %s, %s, %s, %s) returning id""",
+                    (real_id, user_row['email'], pc.get('pid'), pc.get('course_number'), reason, ghoster_email or None))
+        unpair_row_id = cur.fetchone()['id']
 
-    # 1. Log the unpair reason
-    try:
-        df_reasons = download_csv(UNPAIR_REASONS_KEY)
-        new_reason = {
-            'timestamp': datetime.now(timezone.utc).isoformat(),
-            'user_id': target_id,
-            'email': user_row.get('email', ''),
-            'program': user_row.get('program', ''),
-            'course': user_row.get('course', ''),
-            'reason': reason,
-            'ghoster_email': ghoster_email
-        }
-        df_reasons = pd.concat([df_reasons, pd.DataFrame([new_reason])], ignore_index=True)
-        upload_csv(df_reasons, UNPAIR_REASONS_KEY)
-    except Exception as e:
-        logger.error(f"Error saving unpair reasons: {e}")
+        # 2. Gentle Nudge Engine — only fires if reason contains "Ghosting" AND a valid email is given
+        if ghost_flag:
+            record_no_show(cur, user_row['email'], ghoster_email, f"unpair:{unpair_row_id}")
+            ghoster_rows = fetch_df(cur, "r.email = %s", (ghoster_email,))
+            delete_ids = []
+            for _, g_user in ghoster_rows.iterrows():
+                g_name = g_user.get('name', 'Learner')
+                g_prog = g_user.get('program', user_row.get('program', ''))
+                body = (
+                    f"Hi <strong>{g_name}</strong>,<br/><br/>Your matched peer has flagged you for not showing "
+                    f"up to your recent session. We understand juggling life and learning can be tough! "
+                    f"When you have more capacity and are ready to try again, feel free to reregister on PeerFinder."
+                    f"<br/><br/>Best regards,<br/><strong>Peer Finder Team</strong>"
+                )
+                jobs.append((send_email, (ghoster_email, "PeerFinder - Session Attendance Notice", body, g_prog, True)))
+                # Only remove Study Buddy / Group members — volunteers stay in the marketplace
+                if g_user.get('connection_type') in ['find', 'group']:
+                    delete_ids.append(str(g_user['id']))
+            delete_registrations(cur, delete_ids)
+            if real_id in delete_ids:   # edge case: the leaver's own row was the ghoster's
+                run_after_commit(jobs)
+                return jsonify({"success": True})
 
-    # 2. Gentle Nudge Engine — only fires if reason contains "Ghosting" AND a valid email is given
-    # FIX A (continued): also require '@' so we never process 'none', '', or other junk values
-    if 'Ghosting' in reason and ghoster_email and '@' in ghoster_email:
-        try:
-            no_show_df = download_csv(NO_SHOW_OBJECT_KEY)
-            new_no_show = {
-                'timestamp': datetime.now(timezone.utc).isoformat(),
-                'reporter': user_row.get('email', ''),
-                'ghoster': ghoster_email
-            }
-            no_show_df = pd.concat([no_show_df, pd.DataFrame([new_no_show])], ignore_index=True)
-            upload_csv(no_show_df, NO_SHOW_OBJECT_KEY)
-        except Exception as e:
-            logger.error(f"Error saving no-show record: {e}")
+        # 3. Group dissolution
+        old_group_id = str(user_row['group_id'] or '').strip()
+        if old_group_id:
+            grp = get_group_df(cur, old_group_id)
+            before = grp.copy()
+            other_members = grp[grp['id'] != real_id]
+            if not other_members.empty:
+                leaver_type = str(user_row['connection_type'])
+                now_iso = datetime.now(timezone.utc).isoformat()
 
-        ghoster_rows = df[df['email'] == ghoster_email].copy()
-        for g_idx, g_user in ghoster_rows.iterrows():
-            g_name = g_user.get('name', 'Learner')
-            g_prog = g_user.get('program', user_row.get('program', ''))
-            g_type = g_user.get('connection_type', '')
+                # Update volunteer's capacity counter if one exists in the group
+                vol_in_group = other_members[other_members['connection_type'] == 'offer']
+                if not vol_in_group.empty:
+                    v_idx = vol_in_group.index[0]
+                    grp.at[v_idx, 'current_load'] = max(0, int(grp.at[v_idx, 'current_load'] or 0) - 1)
 
-            subject = "PeerFinder - Session Attendance Notice"
-            body = (
-                f"Hi <strong>{g_name}</strong>,<br/><br/>Your matched peer has flagged you for not showing "
-                f"up to your recent session. We understand juggling life and learning can be tough! "
-                f"When you have more capacity and are ready to try again, feel free to reregister on PeerFinder."
-                f"<br/><br/>Best regards,<br/><strong>Peer Finder Team</strong>"
-            )
-            try:
-                send_email(ghoster_email, subject, body, g_prog, is_html=True)
-            except Exception as e:
-                logger.error(f"Error sending ghosting nudge email: {e}")
+                # Who goes back to the queue together with the person leaving:
+                #   - a volunteer leaves       -> their needers have lost their volunteer, so everyone else is released
+                #   - only one person remains  -> nobody is left to work with, so that person is released too
+                #   - anyone else leaves       -> ONLY the leaver goes. The rest of the group stays together
+                if leaver_type == 'offer' or len(other_members) == 1:
+                    for o_idx in other_members.index.tolist():
+                        grp.at[o_idx, 'matched'] = False
+                        grp.at[o_idx, 'group_id'] = ''
+                        grp.at[o_idx, 'timestamp'] = now_iso
+                        grp.at[o_idx, 'match_attempted'] = False
+                        if str(grp.at[o_idx, 'connection_type']) == 'offer':
+                            grp.at[o_idx, 'current_load'] = 0  # a volunteer left alone has no needers any more
+                apply_changes(cur, before, grp)
 
-            # Only remove Study Buddy / Group members — volunteers stay in the marketplace
-            if g_type in ['find', 'group']:
-                df = df.drop(index=g_idx)  # reassign — safer than inplace=True
+        # 4. Free or delete the requesting user
+        if delete_profile:
+            delete_registrations(cur, [real_id])
+        else:
+            cur.execute("""update registrations set matched = false, group_id = null, matched_at = null, unpair_reason = %s,
+                                  current_load = 0, last_activity_at = now(), match_attempted = false
+                           where id = %s::uuid returning group_id""", (reason, real_id))
+            if old_group_id:
+                cur.execute("select id::text as id from groups where public_id = %s", (old_group_id,))
+                g = cur.fetchone()
+                if g: refresh_group_status(cur, [g['id']])
 
-    # 3. Group dissolution
-    # Re-check idx is still valid (edge case: user somehow matched ghoster's email)
-    if idx not in df.index:
-        upload_csv(df)
-        return jsonify({"success": True})
-
-    old_group_id = str(df.at[idx, 'group_id']).strip()
-
-    if old_group_id and old_group_id not in ('', 'nan'):
-        other_members = df[(df['group_id'] == old_group_id) & (df['id'] != target_id)]
-
-        if not other_members.empty:
-            leaver_type = str(df.at[idx, 'connection_type'])
-
-            # Update volunteer's capacity counter if one exists in the group
-            vol_in_group = other_members[other_members['connection_type'] == 'offer']
-            if not vol_in_group.empty:
-                v_idx = vol_in_group.index[0]
-                df.at[v_idx, 'current_load'] = max(0, int(df.at[v_idx, 'current_load'] or 0) - 1)
-
-            # Who goes back to the queue together with the person leaving:
-            #   - a volunteer leaves       -> their needers have lost their volunteer, so everyone else is released
-            #   - only one person remains  -> nobody is left to work with, so that person is released too
-            #   - anyone else leaves       -> ONLY the leaver goes. The rest of the group stays together
-            #                                 (a group of 3, 5 or 8 stays intact when one member drops out,
-            #                                 and it keeps accepting new members until it is full again)
-            if leaver_type == 'offer' or len(other_members) == 1:
-                for o_idx in other_members.index.tolist():
-                    df.at[o_idx, 'matched'] = False
-                    df.at[o_idx, 'group_id'] = ''
-                    df.at[o_idx, 'timestamp'] = datetime.now(timezone.utc).isoformat()
-                    df.at[o_idx, 'match_attempted'] = False
-                    if str(df.at[o_idx, 'connection_type']) == 'offer':
-                        df.at[o_idx, 'current_load'] = 0  # a volunteer left alone has no needers any more
-
-    # 4. Free or delete the requesting user
-    if delete_profile:
-        if idx in df.index:
-            df = df.drop(index=idx)
-    else:
-        if idx in df.index:
-            df.at[idx, 'matched'] = False
-            df.at[idx, 'group_id'] = ''
-            df.at[idx, 'unpair_reason'] = reason
-            df.at[idx, 'current_load'] = 0
-            df.at[idx, 'timestamp'] = datetime.now(timezone.utc).isoformat()
-            df.at[idx, 'match_attempted'] = False
-
-    upload_csv(df)
+    run_after_commit(jobs)
     return jsonify({"success": True})
 
 @app.route('/api/feedback', methods=['POST'])
 @api_wrapper
 def submit_tool_feedback():
     data = request.get_json()
-    df = download_csv(FEEDBACK_OBJECT_KEY)
-    new_row = {'id': str(uuid.uuid4()), 'rating': data.get('rating'), 'comment': data.get('comment', ''), 'timestamp': datetime.now(timezone.utc).isoformat()}
-    df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
-    upload_csv(df, FEEDBACK_OBJECT_KEY)
+    rating = _int_or(data.get('rating'), None)
+    if rating is None or not 1 <= rating <= 5:
+        return jsonify({"success": False, "error": "Rating must be between 1 and 5"}), 400
+    with db_tx() as cur:
+        cur.execute("insert into tool_feedback (id, rating, comment, created_at) values (%s::uuid, %s, %s, now())",
+                    (str(uuid.uuid4()), rating, (data.get('comment') or '') or None))
     return jsonify({"success": True})
+
+SESSION_OUTCOMES = {
+    'Yes, we all met': 'all_met',
+    'Yes, but my peer/some peers did not attend': 'partial_attendance',
+    'No, we had a schedule conflict': 'schedule_conflict',
+    'No, I was completely ghosted / nobody showed up': 'ghosted',
+}
+SESSION_OUTCOMES_REVERSE = {v: k for k, v in SESSION_OUTCOMES.items()}
 
 @app.route('/api/peer-feedback', methods=['POST'])
 @api_wrapper
 def submit_peer_session_feedback():
     data = request.get_json()
-
-    # --- 1. HANDLE THE GENTLE NUDGE & GHOSTER DELETION ---
-    ghoster_emails_str = data.get('ghoster_emails', '')
-    if ghoster_emails_str:
-        emails = [e.strip().lower() for e in ghoster_emails_str.split(',') if e.strip()]
-        if emails:
-            main_df = download_csv(CSV_OBJECT_KEY)
-            no_show_df = download_csv(NO_SHOW_OBJECT_KEY)
-            modified_main = False
-
-            for g_email in emails:
-                new_no_show = {'timestamp': datetime.now(timezone.utc).isoformat(), 'reporter': data.get('email', ''), 'ghoster': g_email}
-                no_show_df = pd.concat([no_show_df, pd.DataFrame([new_no_show])], ignore_index=True)
-
-                ghoster_rows = main_df[main_df['email'] == g_email]
-                for idx, g_user in ghoster_rows.iterrows():
-                    g_name = g_user.get('name', 'Learner')
-                    g_prog = g_user.get('program', data.get('program', 'PF'))
-                    g_type = g_user.get('connection_type', '')
-
-                    subject = "PeerFinder - Session Attendance Notice"
-                    body = f"Hi <strong>{g_name}</strong>,<br/><br/>Your matched peer has flagged you for ghosting / not showing up to your recent session. <br/><br/>We understand juggling life and learning can be tough! When you have more capacity and are ready to try again, please feel free to reregister on PeerFinder.<br/><br/>Best regards,<br/><strong>Peer Finder Team</strong>"
-                    send_email(g_email, subject, body, g_prog, is_html=True)
-
-                    # ONLY delete if they are standard Study Buddy / Group
-                    if g_type in ['find', 'group']:
-                        main_df = main_df.drop(index=idx)
-                        modified_main = True
-
-            upload_csv(no_show_df, NO_SHOW_OBJECT_KEY)
-            if modified_main: upload_csv(main_df, CSV_OBJECT_KEY)
-
-    # --- 2. HANDLE SUBMITTER AUTONOMY (Rematch or Delete) ---
-    rematch_request = data.get('rematch_request', '')
     submitter_email = data.get('email', '').strip().lower()
+    outcome = SESSION_OUTCOMES.get(str(data.get('session_happened', '')).strip())
+    role = str(data.get('role', '')).strip()
+    if outcome is None: return jsonify({"success": False, "error": "Unknown session outcome"}), 400
+    if role not in ('StudyBuddy', 'GroupMember', 'HelpSeeker', 'Volunteer'):
+        return jsonify({"success": False, "error": "Unknown role"}), 400
 
-    if rematch_request in ['Rematch', 'Delete']:
-        main_df = download_csv(CSV_OBJECT_KEY)
-        submitter_rows = main_df[main_df['email'] == submitter_email]
-        if not submitter_rows.empty:
-            idx = submitter_rows.index[0]
-            if rematch_request == 'Delete':
-                main_df = main_df.drop(index=idx)
-            elif rematch_request == 'Rematch':
-                main_df.at[idx, 'matched'] = False
-                main_df.at[idx, 'group_id'] = ''
-                main_df.at[idx, 'match_attempted'] = False
-                main_df.at[idx, 'timestamp'] = datetime.now(timezone.utc).isoformat()
-            upload_csv(main_df, CSV_OBJECT_KEY)
+    ghoster_emails = [e.strip().lower() for e in str(data.get('ghoster_emails', '') or '').split(',') if e.strip()]
+    rematch_request = data.get('rematch_request', '')
+    jobs = []
 
-    # --- 3. SAVE THE ULTRA-LEAN FEEDBACK ---
-    df_feedback = download_csv(SESSION_FEEDBACK_OBJECT_KEY)
-    new_row = {
-        'id': str(uuid.uuid4()),
-        'timestamp': datetime.now(timezone.utc).isoformat(),
-        'email': data.get('email', ''),
-        'program': data.get('program', ''),
-        'course': data.get('course', ''),
-        'role': data.get('role', ''),
-        'volunteer_email': data.get('volunteer_email', ''),
-        'session_happened': data.get('session_happened', ''),
-        'ghoster_emails': data.get('ghoster_emails', ''),
-        'rematch_request': data.get('rematch_request', ''),
-        'overall_rating': data.get('overall_rating', 0),
-        'progress': data.get('progress', ''),
-        'feedback_details': data.get('feedback_details', '')
-    }
-    df_feedback = pd.concat([df_feedback, pd.DataFrame([new_row])], ignore_index=True)
-    upload_csv(df_feedback, SESSION_FEEDBACK_OBJECT_KEY)
+    with db_tx() as cur:
+        involved = program_codes_for(cur, emails=[submitter_email] + ghoster_emails)
+    feedback_id = str(uuid.uuid4())
 
+    with db_tx(*involved) as cur:
+        # --- 1. HANDLE THE GENTLE NUDGE & GHOSTER DELETION ---
+        for g_email in ghoster_emails:
+            record_no_show(cur, submitter_email, g_email, f"feedback:{feedback_id}")
+            ghoster_rows = fetch_df(cur, "r.email = %s", (g_email,))
+            delete_ids = []
+            for _, g_user in ghoster_rows.iterrows():
+                g_name = g_user.get('name', 'Learner')
+                g_prog = g_user.get('program', data.get('program', 'PF'))
+                body = f"Hi <strong>{g_name}</strong>,<br/><br/>Your matched peer has flagged you for ghosting / not showing up to your recent session. <br/><br/>We understand juggling life and learning can be tough! When you have more capacity and are ready to try again, please feel free to reregister on PeerFinder.<br/><br/>Best regards,<br/><strong>Peer Finder Team</strong>"
+                jobs.append((send_email, (g_email, "PeerFinder - Session Attendance Notice", body, g_prog, True)))
+                # ONLY delete if they are standard Study Buddy / Group
+                if g_user.get('connection_type') in ['find', 'group']:
+                    delete_ids.append(str(g_user['id']))
+            delete_registrations(cur, delete_ids)
+
+        # --- 2. HANDLE SUBMITTER AUTONOMY (Rematch or Delete) ---
+        if rematch_request in ['Rematch', 'Delete']:
+            cur.execute("select id::text as id, group_id::text as g from registrations where email = %s order by registered_at limit 1",
+                        (submitter_email,))
+            sub = cur.fetchone()
+            if sub:
+                if rematch_request == 'Delete':
+                    delete_registrations(cur, [sub['id']])
+                else:
+                    cur.execute("""update registrations set matched = false, group_id = null, match_attempted = false,
+                                          last_activity_at = now() where id = %s::uuid""", (sub['id'],))
+                    if sub['g']: refresh_group_status(cur, [sub['g']])
+
+        # --- 3. SAVE THE FEEDBACK ---
+        code = str(data.get('program', '')).strip()
+        cur.execute("select id from programs where code = %s", (code,))
+        prog = cur.fetchone()
+        m = re.match(r'^[A-Za-z]+-(\d+)', str(data.get('course', '')).strip())
+        rating = _int_or(data.get('overall_rating', 0), 0)
+        rating = rating if (rating and 1 <= rating <= 5 and outcome in ('all_met', 'partial_attendance')) else None
+        cur.execute("""insert into peer_session_feedback (id, created_at, email, program_id, course_number, role, volunteer_email,
+                           session_outcome, ghoster_emails, rematch_request, overall_rating, progress, feedback_details)
+                       values (%s::uuid, now(), %s, %s, %s, %s, %s, %s::session_outcome, %s, %s, %s, %s, %s)""",
+                    (feedback_id, submitter_email, prog['id'] if prog else None, int(m.group(1)) if m else None, role,
+                     (data.get('volunteer_email') or '').strip().lower() or None, outcome, ghoster_emails,
+                     rematch_request if rematch_request in ('Rematch', 'Delete') else None, rating,
+                     data.get('progress') or None, data.get('feedback_details') or None))
+
+    run_after_commit(jobs)
     return jsonify({"success": True})
 
 @app.route('/api/leaderboard', methods=['GET'])
 @api_wrapper
 def get_leaderboard():
-    df_feedback = download_csv(SESSION_FEEDBACK_OBJECT_KEY)
-    if df_feedback.empty or 'volunteer_email' not in df_feedback.columns: return jsonify({"success": True, "leaderboard": []})
-
-    df_users = download_csv(CSV_OBJECT_KEY)
-
-    df_feedback['volunteer_email'] = df_feedback['volunteer_email'].astype(str).str.strip().str.lower()
-    df_feedback['overall_rating'] = pd.to_numeric(df_feedback['overall_rating'], errors='coerce').fillna(0)
-
-    valid_feedback = df_feedback[(df_feedback['volunteer_email'] != '') & (df_feedback['volunteer_email'] != 'nan')]
-
-    if not valid_feedback.empty:
-        leaders = valid_feedback.groupby('volunteer_email')['overall_rating'].sum().reset_index()
-        leaders = leaders.sort_values(by='overall_rating', ascending=False).head(10)
-    else:
-        return jsonify({"success": True, "leaderboard": []})
-
-    leaderboard = []
-    for _, row in leaders.iterrows():
-        p_email = row['volunteer_email']
-        score = int(row['overall_rating'])
-        user_match = df_users[df_users['email'].str.lower() == p_email]
-
-        # Display pseudonym instead of full name to protect Volunteer privacy
-        name = p_email.split('@')[0]
-        if not user_match.empty:
-            name = user_match.iloc[0].get('pseudonym') or user_match.iloc[0]['name']
-
-        leaderboard.append({"name": name, "score": score})
-
+    with db_tx() as cur:
+        cur.execute("""
+            select f.volunteer_email as email, sum(coalesce(f.overall_rating, 0))::int as score,
+                   (select coalesce(nullif(r.pseudonym, ''), r.name) from registrations r where r.email = f.volunteer_email
+                    order by (coalesce(r.pseudonym, '') <> '') desc, r.registered_at limit 1) as display_name
+            from peer_session_feedback f
+            where f.volunteer_email is not null and f.volunteer_email <> ''
+            group by f.volunteer_email order by score desc, f.volunteer_email limit 10""")
+        rows = cur.fetchall()
+    # Display pseudonym instead of full name to protect Volunteer privacy
+    leaderboard = [{"name": r['display_name'] or r['email'].split('@')[0], "score": int(r['score'])} for r in rows]
     return jsonify({"success": True, "leaderboard": leaderboard})
 
 @app.route('/api/admin/data', methods=['POST'])
@@ -1155,13 +1350,17 @@ def get_leaderboard():
 def get_admin_data():
     if request.get_json().get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
 
-    df = download_csv()
+    with db_tx() as cur:
+        df = fetch_df(cur)
+        cur.execute("select avg(rating)::float as avg from tool_feedback")
+        avg_rating = cur.fetchone()['avg']
+
     total = len(df)
-    matched_count = len(df[df['matched'] == True])
+    matched_count = int(df['matched'].sum())
     pending_count = total - matched_count
     match_rate = f"{(matched_count / total * 100):.1f}%" if total > 0 else "0.0%"
 
-    matched_df = df[df['matched'] == True].dropna(subset=['timestamp', 'matched_timestamp']).copy()
+    matched_df = df[(df['matched'] == True) & (df['matched_timestamp'] != '')].copy()
     if not matched_df.empty:
         matched_df['ts'] = pd.to_datetime(matched_df['timestamp'], errors='coerce', utc=True)
         matched_df['mts'] = pd.to_datetime(matched_df['matched_timestamp'], errors='coerce', utc=True)
@@ -1172,19 +1371,13 @@ def get_admin_data():
         else: match_speed = f"{med_wait:.1f} Hrs"
     else: match_speed = "N/A"
 
-    try:
-        df_feedback = download_csv(FEEDBACK_OBJECT_KEY)
-        if not df_feedback.empty and 'rating' in df_feedback.columns:
-            avg_rating = pd.to_numeric(df_feedback['rating'], errors='coerce').mean()
-            tool_rating = f"{avg_rating:.1f} / 5.0" if pd.notna(avg_rating) else "N/A"
-        else: tool_rating = "N/A"
-    except Exception: tool_rating = "N/A"
-
+    tool_rating = f"{avg_rating:.1f} / 5.0" if avg_rating is not None else "N/A"
     stats = {
         "total": total, "matched": matched_count, "pending": pending_count, "match_rate": match_rate,
         "match_speed": match_speed, "tool_rating": tool_rating
     }
-    return jsonify({"success": True, "stats": stats, "learners": df.fillna("").to_dict('records')})
+    learners = df.drop(columns=['_group_total']).fillna("").to_dict('records')
+    return jsonify({"success": True, "stats": stats, "learners": learners})
 
 @app.route('/api/admin/random-pair', methods=['POST'])
 @api_wrapper
@@ -1192,28 +1385,34 @@ def random_pair():
     data = request.get_json()
     if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
     tid = data.get('user_id')
-    df = download_csv()
-    t_row = df[df['id'] == tid]
-    if t_row.empty: return jsonify({"error": "User not found"}), 404
-    if bool(t_row.iloc[0]['matched']): return jsonify({"error": "Already matched"}), 400
+    with db_tx() as cur:
+        codes = program_codes_for(cur, ids=[str(tid)])
+    if not codes: return jsonify({"error": "User not found"}), 404
 
-    user = t_row.iloc[0]
-    size = str(user['group_size']).replace('.0', '').strip() if pd.notna(user['group_size']) else '2'
-    pool = df[(df['matched'] == False) & (df['id'] != tid) & (df['program'].apply(normalize_str) == normalize_str(user['program'])) & (df['group_size'].astype(str).str.replace('.0', '', regex=False).str.strip() == size)]
+    with db_tx(*codes) as cur:
+        t_row = fetch_df(cur, "r.id::text = %s", (str(tid),))
+        if t_row.empty: return jsonify({"error": "User not found"}), 404
+        if bool(t_row.iloc[0]['matched']): return jsonify({"error": "Already matched"}), 400
 
-    needed = int(size) - 1
-    if len(pool) < needed: return jsonify({"success": False, "message": "Not enough learners in the queue for this group size."}), 200
+        user = t_row.iloc[0]
+        size = str(user['group_size']).replace('.0', '').strip() or '2'
+        df = fetch_df(cur, "p.code = %s and not r.matched", (user['program'],))
+        pool = df[(df['id'] != tid) & (df['group_size'].astype(str).str.replace('.0', '', regex=False).str.strip() == size)]
 
-    peers = pool.sample(n=needed)
-    gid = f"group-random-{uuid.uuid4()}"
-    iso = datetime.now(timezone.utc).isoformat()
+        needed = int(size) - 1
+        if len(pool) < needed: return jsonify({"success": False, "message": "Not enough learners in the queue for this group size."}), 200
 
-    idx_list = [t_row.index[0]] + peers.index.tolist()
-    df.loc[idx_list, 'matched'] = True
-    df.loc[idx_list, 'group_id'] = gid
-    df.loc[idx_list, 'matched_timestamp'] = iso
-    upload_csv(df)
-    notify_group_match(df, gid)
+        peers = pool.sample(n=needed)
+        gid = new_public_group_id('random')
+        iso = datetime.now(timezone.utc).isoformat()
+        work = pd.concat([df[df['id'] == tid], peers]).reset_index(drop=True)
+        before = work.copy()
+        work['matched'] = True
+        work['group_id'] = gid
+        work['matched_timestamp'] = iso
+        apply_changes(cur, before, work)
+        grp_df = get_group_df(cur, gid)
+    notify_group_match(grp_df, gid)
     return jsonify({"success": True, "message": "Matched!"})
 
 @app.route('/api/admin/manual-pair', methods=['POST'])
@@ -1221,72 +1420,109 @@ def random_pair():
 def manual_pair():
     data = request.get_json()
     if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
-    ids = data.get('user_ids', [])
+    ids = [str(i) for i in data.get('user_ids', [])]
     if len(ids) < 2: return jsonify({"error": "Select 2+"}), 400
-    df = download_csv()
-    rows = df[df['id'].isin(ids)]
-    if len(rows) != len(ids): return jsonify({"error": "Users not found"}), 404
-    if rows['matched'].any(): return jsonify({"error": "Already matched"}), 400
-    gid = f"group-manual-{uuid.uuid4()}"
-    iso = datetime.now(timezone.utc).isoformat()
-    df.loc[rows.index, 'matched'] = True
-    df.loc[rows.index, 'group_id'] = gid
-    df.loc[rows.index, 'matched_timestamp'] = iso
-    upload_csv(df)
-    notify_group_match(df, gid)
+    with db_tx() as cur:
+        codes = program_codes_for(cur, ids=ids)
+
+    with db_tx(*codes) as cur:
+        rows = fetch_df(cur, "r.id::text = any(%s)", (ids,))
+        if len(rows) != len(ids): return jsonify({"error": "Users not found"}), 404
+        if rows['matched'].any(): return jsonify({"error": "Already matched"}), 400
+        gid = new_public_group_id('manual')
+        iso = datetime.now(timezone.utc).isoformat()
+        before = rows.copy()
+        rows['matched'] = True
+        rows['group_id'] = gid
+        rows['matched_timestamp'] = iso
+        apply_changes(cur, before, rows)
+        grp_df = get_group_df(cur, gid)
+    notify_group_match(grp_df, gid)
     return jsonify({"success": True, "message": "Paired!"})
 
 @app.route('/api/admin/nudge-feedback', methods=['POST'])
 @api_wrapper
 def nudge_feedback():
     if request.json.get('password') != ADMIN_PASSWORD: return jsonify({'success': False}), 401
-    df_peers = download_csv()
-    df_feed = download_csv(SESSION_FEEDBACK_OBJECT_KEY)
+    with db_tx() as cur:
+        cur.execute("""
+            select r.email, r.name, c.label as course, p.code as program
+            from registrations r join programs p on p.id = r.program_id join courses c on c.id = r.course_id
+            where r.matched and r.matched_at < now() - interval '3 days'
+              and not exists (select 1 from peer_session_feedback f where f.email = r.email)""")
+        due = cur.fetchall()
 
-    three_days_ago = datetime.now(timezone.utc) - timedelta(days=3)
     nudged_count = 0
-
-    for idx, row in df_peers[df_peers['matched'] == True].iterrows():
+    for row in due:
         try:
-            match_time = datetime.fromisoformat(str(row['matched_timestamp']))
-            if match_time < three_days_ago:
-                has_feedback = not df_feed[df_feed['email'] == row['email']].empty
-                if not has_feedback:
-                    send_email(
-                        to=row['email'],
-                        subject="Rate your ALX Peer Session! ⭐",
-                        body=f"Hi {row['name']},<br/><br/>We noticed you were matched a few days ago for {row['course']}. Please log in to PeerFinder and submit your session feedback to help your peers earn Legacy Points!<br/><br/>Thank you.",
-                        program_name=row['program']
-                    )
-                    nudged_count += 1
-        except: pass
+            send_email(
+                to=row['email'],
+                subject="Rate your ALX Peer Session! ⭐",
+                body=f"Hi {row['name']},<br/><br/>We noticed you were matched a few days ago for {row['course']}. Please log in to PeerFinder and submit your session feedback to help your peers earn Legacy Points!<br/><br/>Thank you.",
+                program_name=row['program']
+            )
+            nudged_count += 1
+        except Exception: pass
 
     return jsonify({'success': True, 'message': f'Sent nudges to {nudged_count} learners.'})
 
-# --- FILE DOWNLOADS ---
+# --- FILE DOWNLOADS (same column layout as the old CSV files, so existing analysis scripts keep working) ---
+def _csv_response(df):
+    return Response(df.to_csv(index=False), mimetype='text/csv')
+
 @app.route('/api/admin/download', methods=['POST'])
 @api_wrapper
 def admin_dl():
     if request.get_json().get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
-    return Response(download_csv().to_csv(index=False), mimetype='text/csv')
+    with db_tx() as cur:
+        df = fetch_df(cur)
+    out = df.copy()
+    return _csv_response(out[LEGACY_COLUMNS])
 
 @app.route('/api/admin/download-feedback', methods=['POST'])
 @api_wrapper
 def dl_feedback():
     if request.get_json().get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
-    return Response(download_csv(FEEDBACK_OBJECT_KEY).to_csv(index=False), mimetype='text/csv')
+    with db_tx() as cur:
+        cur.execute("select id::text as id, rating, coalesce(comment,'') as comment, created_at as timestamp from tool_feedback order by created_at")
+        df = pd.DataFrame(cur.fetchall(), columns=['id', 'rating', 'comment', 'timestamp'])
+    df['timestamp'] = df['timestamp'].apply(_iso)
+    return _csv_response(df)
 
 @app.route('/api/admin/download-session-feedback', methods=['POST'])
 @api_wrapper
 def dl_session_feedback():
     if request.get_json().get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
-    return Response(download_csv(SESSION_FEEDBACK_OBJECT_KEY).to_csv(index=False), mimetype='text/csv')
+    cols = ['id', 'timestamp', 'email', 'program', 'course', 'role', 'volunteer_email', 'session_happened', 'ghoster_emails',
+            'rematch_request', 'overall_rating', 'progress', 'feedback_details']
+    with db_tx() as cur:
+        cur.execute("""
+            select f.id::text as id, f.created_at as timestamp, f.email, coalesce(p.code,'') as program,
+                   case when f.course_number is null then '' else coalesce(p.code,'') || '-' || f.course_number end as course,
+                   f.role, coalesce(f.volunteer_email,'') as volunteer_email, f.session_outcome::text as session_happened,
+                   array_to_string(f.ghoster_emails, ',') as ghoster_emails, coalesce(f.rematch_request,'') as rematch_request,
+                   coalesce(f.overall_rating, 0) as overall_rating, coalesce(f.progress,'') as progress,
+                   coalesce(f.feedback_details,'') as feedback_details
+            from peer_session_feedback f left join programs p on p.id = f.program_id order by f.created_at""")
+        df = pd.DataFrame(cur.fetchall(), columns=cols)
+    df['timestamp'] = df['timestamp'].apply(_iso)
+    df['session_happened'] = df['session_happened'].map(SESSION_OUTCOMES_REVERSE)
+    return _csv_response(df)
 
 @app.route('/api/admin/download-unpair-reasons', methods=['POST'])
 @api_wrapper
 def download_unpair_reasons():
     if request.json.get('password') != ADMIN_PASSWORD: return jsonify({'success': False}), 401
-    return Response(download_csv(UNPAIR_REASONS_KEY).to_csv(index=False), mimetype='text/csv')
+    cols = ['timestamp', 'user_id', 'email', 'program', 'course', 'reason', 'ghoster_email']
+    with db_tx() as cur:
+        cur.execute("""
+            select u.created_at as timestamp, u.user_id::text as user_id, u.email, coalesce(p.code,'') as program,
+                   coalesce(c.label,'') as course, u.reason, coalesce(u.ghoster_email,'') as ghoster_email
+            from unpair_reasons u left join programs p on p.id = u.program_id
+            left join courses c on c.program_id = u.program_id and c.course_number = u.course_number order by u.created_at""")
+        df = pd.DataFrame(cur.fetchall(), columns=cols)
+    df['timestamp'] = df['timestamp'].apply(_iso)
+    return _csv_response(df)
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000, host='0.0.0.0')
