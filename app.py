@@ -22,6 +22,9 @@ import base64
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import urllib.parse
+import hmac
+import hashlib
+from html import escape as html_escape
 
 # === CONFIGURATION ===
 load_dotenv()
@@ -695,7 +698,7 @@ def load_working_set(cur, program_code):
     Matched rows in full, finished groups are deliberately left out — that is most of the table.
     """
     return fetch_df(cur, """
-        p.code = %(p)s and (
+        p.code = %(p)s and r.inactive_at is null and (
             r.matched = false
             or r.connection_type = 'offer'
             or r.group_id in (
@@ -842,7 +845,7 @@ def record_no_show(cur, reporter_email, ghoster_email, source_ref):
 
 @app.route('/', methods=['GET'])
 @api_wrapper
-def health(): return jsonify({"status": "active", "version": "CA_Modular_SmartVacuum_v3_postgres"})
+def health(): return jsonify({"status": "active", "version": "CA_Modular_SmartVacuum_v4_reengage"})
 
 def _int_or(v, default):
     try: return int(float(str(v).strip()))
@@ -882,10 +885,14 @@ def register():
             return jsonify({"success": False, "error": str(e)}), 400
 
         # Duplicate check (same person + same kind of request + same course)
-        cur.execute("""select id::text as id, matched from registrations
+        cur.execute("""select id::text as id, matched, inactive_at from registrations
                        where (email = %s or phone = %s) and connection_type = %s::connection_type and course_id = %s
-                       order by registered_at limit 1""", (email, phone, conn_type, course_id))
+                       order by (inactive_at is not null), registered_at limit 1""", (email, phone, conn_type, course_id))
         existing = cur.fetchone()
+        if existing and existing['inactive_at'] is not None and not existing['matched']:
+            # They cancelled via the re-engagement email earlier; let them start fresh.
+            cur.execute("delete from registrations where id = %s::uuid", (existing['id'],))
+            existing = None
         if existing:
             return jsonify({"success": False, "is_duplicate": True, "user_id": existing['id'], "already_matched": bool(existing['matched'])})
 
@@ -959,7 +966,7 @@ def marketplace():
             select r.id::text as id, r.pseudonym, r.country, r.timezone, r.availability, r.language, c.label as course,
                    r.volunteer_capacity as cap, r.current_load as load
             from registrations r join programs p on p.id = r.program_id join courses c on c.id = r.course_id
-            where r.connection_type = 'offer' and p.code = %s and c.course_number >= %s and r.current_load < r.volunteer_capacity
+            where r.connection_type = 'offer' and r.inactive_at is null and p.code = %s and c.course_number >= %s and r.current_load < r.volunteer_capacity
             order by r.registered_at""", (program, course_num))
         rows = cur.fetchall()
 
@@ -1037,7 +1044,7 @@ def _run_auto_match_queue_job():
     try:
         with db_tx() as cur:
             cur.execute("""select p.code, count(*) as n from registrations r join programs p on p.id = r.program_id
-                           where not r.matched group by p.code order by p.code""")
+                           where not r.matched and r.inactive_at is null group by p.code order by p.code""")
             queue = cur.fetchall()
         total_before = sum(r['n'] for r in queue)
 
@@ -1078,7 +1085,7 @@ def _run_auto_match_queue_job():
                 logger.error(f"Auto-match failed for program {code}: {e}")
 
         with db_tx() as cur:
-            cur.execute("select count(*) as n from registrations where not matched")
+            cur.execute("select count(*) as n from registrations where not matched and inactive_at is null")
             pending_after = cur.fetchone()['n']
 
         if not unique_groups:
@@ -1355,9 +1362,16 @@ def get_admin_data():
         cur.execute("select avg(rating)::float as avg from tool_feedback")
         avg_rating = cur.fetchone()['avg']
 
+    cur_info = {}
+    with db_tx() as cur2:
+        cur2.execute("""select id::text as id, inactive_at, last_reengaged_at, reengage_count, reengage_response, reengage_responded_at
+                        from registrations where inactive_at is not null or last_reengaged_at is not null""")
+        for rr in cur2.fetchall(): cur_info[rr['id']] = rr
+    df['inactive'] = df['id'].map(lambda i: bool(cur_info.get(i) and cur_info[i]['inactive_at'] is not None))
+    df['reengage'] = df['id'].map(lambda i: _reengage_label(cur_info.get(i)))
     total = len(df)
     matched_count = int(df['matched'].sum())
-    pending_count = total - matched_count
+    pending_count = int(((~df['matched']) & (~df['inactive'])).sum())
     match_rate = f"{(matched_count / total * 100):.1f}%" if total > 0 else "0.0%"
 
     matched_df = df[(df['matched'] == True) & (df['matched_timestamp'] != '')].copy()
@@ -1396,7 +1410,7 @@ def random_pair():
 
         user = t_row.iloc[0]
         size = str(user['group_size']).replace('.0', '').strip() or '2'
-        df = fetch_df(cur, "p.code = %s and not r.matched", (user['program'],))
+        df = fetch_df(cur, "p.code = %s and not r.matched and r.inactive_at is null", (user['program'],))
         pool = df[(df['id'] != tid) & (df['group_size'].astype(str).str.replace('.0', '', regex=False).str.strip() == size)]
 
         needed = int(size) - 1
@@ -1429,6 +1443,8 @@ def manual_pair():
         rows = fetch_df(cur, "r.id::text = any(%s)", (ids,))
         if len(rows) != len(ids): return jsonify({"error": "Users not found"}), 404
         if rows['matched'].any(): return jsonify({"error": "Already matched"}), 400
+        cur.execute("select count(*) as n from registrations where id::text = any(%s) and inactive_at is not null", (ids,))
+        if cur.fetchone()['n']: return jsonify({"error": "One of these learners cancelled their request"}), 400
         gid = new_public_group_id('manual')
         iso = datetime.now(timezone.utc).isoformat()
         before = rows.copy()
@@ -1465,6 +1481,318 @@ def nudge_feedback():
         except Exception: pass
 
     return jsonify({'success': True, 'message': f'Sent nudges to {nudged_count} learners.'})
+
+# =====================================================================
+# === RE-ENGAGEMENT EMAILS (learners stuck in the queue 30+ days) ====
+# =====================================================================
+# Admin clicks "Re-engage" -> preview count -> confirm -> emails go out in a background thread.
+# Each email has three one-click choices (keep looking / match me with anyone anywhere / cancel).
+# Links are signed (HMAC) so no login is needed, and every link first shows a confirm page that
+# needs a button press (POST) — email security scanners "click" links automatically, and a plain
+# GET must never change anything.
+
+REENGAGE_SECRET = os.environ.get('REENGAGE_SECRET') or os.environ.get('SECRET_KEY')   # NOT the random fallback above
+PUBLIC_API_URL = (os.environ.get('PUBLIC_API_URL') or 'https://alx-foundations-peer-finder.onrender.com').rstrip('/')
+REENGAGE_MIN_DAYS = 30           # default: waiting at least this long
+REENGAGE_COOLDOWN_DAYS = 14      # never email the same learner more often than this
+REENGAGE_KEEP_COOLDOWN_DAYS = 30 # after someone replies "keep looking", leave them alone this long
+REENGAGE_MAX_PER_RUN = 100       # safety cap per click
+REENGAGE_LINK_DAYS = 45          # how long the links in an email keep working
+REENGAGE_PROGRAMS = ['VA', 'AiCE', 'PF', 'CC', 'GD', 'FA', 'FLA']
+
+if not REENGAGE_SECRET:
+    logger.warning("REENGAGE_SECRET (or SECRET_KEY) is not set — the re-engagement email button will refuse to send. "
+                   "Set REENGAGE_SECRET to any long random string in Render.")
+
+REENGAGE_STATUS = {"running": False, "total": 0, "sent": 0, "failed": 0, "skipped": 0,
+                   "last_started": None, "last_finished": None, "last_message": None}
+_reengage_lock = threading.Lock()
+
+def _reengage_sig(payload):
+    return hmac.new(REENGAGE_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+
+def make_reengage_token(reg_id, action):
+    exp = int((datetime.now(timezone.utc) + timedelta(days=REENGAGE_LINK_DAYS)).timestamp())
+    payload = f"{reg_id}.{action}.{exp}"
+    return f"{payload}.{_reengage_sig(payload)}"
+
+def parse_reengage_token(token):
+    """-> (reg_id, action) | 'expired' | None"""
+    try:
+        if not REENGAGE_SECRET: return None
+        reg_id, action, exp, sig = str(token).split('.')
+        if not hmac.compare_digest(sig, _reengage_sig(f"{reg_id}.{action}.{exp}")): return None
+        if action not in ('keep', 'widen', 'cancel'): return None
+        uuid.UUID(reg_id)
+        if int(exp) < time.time(): return 'expired'
+        return reg_id, action
+    except Exception:
+        return None
+
+def _reengage_label(info):
+    """Short text for the admin table: what happened with this learner's re-engagement email."""
+    if not info: return ''
+    def d(ts): return ts.strftime('%d %b') if ts else ''
+    if info.get('inactive_at'): return f"Cancelled {d(info['inactive_at'])}"
+    resp = info.get('reengage_response')
+    if resp == 'widen': return f"Replied: widened to Global ({d(info['reengage_responded_at'])})"
+    if resp == 'keep': return f"Replied: keep looking ({d(info['reengage_responded_at'])})"
+    if info.get('last_reengaged_at'):
+        n = info.get('reengage_count') or 1
+        return f"Emailed {d(info['last_reengaged_at'])}" + (f" (x{n})" if n > 1 else "")
+    return ''
+
+_REENGAGE_FILTER = """
+    not r.matched and r.inactive_at is null
+    and r.last_activity_at <= now() - make_interval(days => %(d)s)
+    and (%(prog)s::text is null or p.code = %(prog)s)
+"""
+_REENGAGE_NOT_COOLING = """
+    and (r.last_reengaged_at is null or r.last_reengaged_at <= now() - make_interval(days => %(cool)s))
+    and (r.reengage_responded_at is null or r.reengage_responded_at <= now() - make_interval(days => %(keep)s))
+"""
+
+def _reengage_params(min_days, program, limit=None):
+    return {'d': int(min_days), 'prog': program, 'cool': REENGAGE_COOLDOWN_DAYS,
+            'keep': REENGAGE_KEEP_COOLDOWN_DAYS, 'lim': limit or REENGAGE_MAX_PER_RUN}
+
+def _reengage_candidates(cur, min_days, program=None, limit=None):
+    """Learners to email: waiting 30+ days, not a volunteer, not recently emailed / not recently replied."""
+    cur.execute(f"""
+        select r.id::text as id, r.name, r.email, r.country, r.match_preference::text as pref,
+               r.connection_type::text as ctype, r.group_size, p.code as program, c.label as course,
+               (now()::date - r.last_activity_at::date) as days_waiting
+        from registrations r join programs p on p.id = r.program_id join courses c on c.id = r.course_id
+        where {_REENGAGE_FILTER} and r.connection_type <> 'offer' {_REENGAGE_NOT_COOLING}
+        order by r.last_activity_at limit %(lim)s""", _reengage_params(min_days, program, limit))
+    return cur.fetchall()
+
+def _btn(url, label, bg):
+    return (f'<a href="{url}" style="display:block;text-align:center;padding:13px 18px;margin:10px 0;background:{bg};'
+            f'color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">{label}</a>')
+
+def build_reengage_email(p):
+    first = html_escape((p['name'] or '').strip().split(' ')[0] or 'there')
+    ctype = p['ctype']
+    size = _int_or(p.get('group_size'), 2)
+    wanted = ('a study group of %d' % size) if ctype == 'group' else ('someone to support you' if ctype == 'need' else 'a study partner')
+    days = int(p['days_waiting'] or 0)
+    country = html_escape((p.get('country') or '').strip()) or 'your country'
+    pref = (p.get('pref') or 'global').lower()
+    if ctype == 'need':
+        reason = "There aren't enough available supporters at the right course level for your request yet."
+    elif pref == 'country':
+        reason = f"You asked to be matched with learners in <strong>{country}</strong>, and right now there aren't enough people there waiting for the same thing."
+    elif pref == 'buffer':
+        reason = "You asked to be matched with learners within about 2 hours of your time zone, and right now there aren't enough people there waiting for the same thing."
+    else:
+        reason = "There aren't enough learners waiting for the same course and group size right now."
+    links = {a: f"{PUBLIC_API_URL}/api/reengage/{make_reengage_token(p['id'], a)}" for a in ('keep', 'widen', 'cancel')}
+    widen_btn = '' if pref == 'global' else (_btn(links['widen'], 'Match me with anyone, anywhere', '#1a73e8') +
+        '<div style="font-size:13px;color:#666;margin:-4px 0 8px;">Opens your request to learners in any country. This is the fastest way to get matched.</div>')
+    body = f"""<h2 style="color:#091F40;margin-top:0;">Are you still looking for {wanted}?</h2>
+    Hi <strong>{first}</strong>,<br/><br/>
+    You asked PeerFinder for {wanted} on <strong>{html_escape(p['course'])}</strong> {days} days ago, and we haven't found a match yet. Sorry for the wait.<br/><br/>
+    {reason}<br/><br/>
+    Tell us what you'd like to do (one click, no login):
+    {_btn(links['keep'], 'Yes, keep looking', '#091F40')}
+    {widen_btn}
+    {_btn(links['cancel'], 'Cancel my request', '#9e9e9e')}
+    <br/>If you do nothing, your request stays in the queue.<br/><br/>
+    Best regards,<br/><strong>Peer Finder Team</strong>"""
+    return "Are you still looking for a match? - ALX PeerFinder", body
+
+def _run_reengage_job(min_days, program):
+    sent = failed = skipped = 0
+    failed_programs = {}
+    try:
+        with db_tx() as cur:
+            people = _reengage_candidates(cur, min_days, program, REENGAGE_MAX_PER_RUN)
+        REENGAGE_STATUS.update(total=len(people), sent=0, failed=0, skipped=0)
+        for p in people:
+            try:
+                # Re-check just before sending: they may have been matched or cancelled in the meantime.
+                with db_tx() as cur:
+                    cur.execute("select 1 from registrations where id = %s::uuid and not matched and inactive_at is null", (p['id'],))
+                    still_waiting = cur.fetchone() is not None
+                if not still_waiting:
+                    skipped += 1
+                else:
+                    subject, body = build_reengage_email(p)
+                    ok = send_email(p['email'], subject, body, p['program'], True)
+                    if ok:
+                        with db_tx() as cur:
+                            cur.execute("""update registrations set last_reengaged_at = now(), reengage_count = reengage_count + 1
+                                           where id = %s::uuid""", (p['id'],))
+                        sent += 1
+                    else:
+                        failed += 1
+                        failed_programs[p['program']] = failed_programs.get(p['program'], 0) + 1
+            except Exception as e:
+                logger.error(f"Re-engage failed for {p.get('id')}: {e}")
+                failed += 1
+                failed_programs[p['program']] = failed_programs.get(p['program'], 0) + 1
+            REENGAGE_STATUS.update(sent=sent, failed=failed, skipped=skipped)
+            time.sleep(0.2)
+        msg = f"Re-engagement emails: {sent} sent"
+        if skipped: msg += f", {skipped} skipped (matched or cancelled meanwhile)"
+        if failed:
+            msg += f", {failed} FAILED to send (" + ", ".join(f"{k}: {v}" for k, v in sorted(failed_programs.items())) + \
+                   "). A failed program usually means that program's Gmail token is missing or expired; those learners were not marked as emailed, so you can retry."
+        msg += "."
+        REENGAGE_STATUS.update(running=False, last_finished=datetime.now(timezone.utc).isoformat(), last_message=msg)
+    except Exception as e:
+        logger.exception("Re-engagement job crashed")
+        REENGAGE_STATUS.update(running=False, last_finished=datetime.now(timezone.utc).isoformat(),
+                               last_message=f"Re-engagement run stopped early after {sent} sent: {e}")
+
+def _reengage_args(data):
+    min_days = max(7, min(365, _int_or(data.get('min_days'), REENGAGE_MIN_DAYS)))
+    program = data.get('program')
+    if program not in REENGAGE_PROGRAMS: program = None
+    return min_days, program
+
+@app.route('/api/admin/reengage/preview', methods=['POST'])
+@api_wrapper
+def reengage_preview():
+    data = request.get_json() or {}
+    if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
+    min_days, program = _reengage_args(data)
+    with db_tx() as cur:
+        people = _reengage_candidates(cur, min_days, program, 100000)
+        cur.execute(f"""
+            select count(*) filter (where r.connection_type = 'offer') as volunteers_skipped,
+                   count(*) filter (where r.connection_type <> 'offer' and not (
+                       (r.last_reengaged_at is null or r.last_reengaged_at <= now() - make_interval(days => %(cool)s))
+                       and (r.reengage_responded_at is null or r.reengage_responded_at <= now() - make_interval(days => %(keep)s))
+                   )) as recently_contacted
+            from registrations r join programs p on p.id = r.program_id
+            where {_REENGAGE_FILTER}""", _reengage_params(min_days, program))
+        skipped = cur.fetchone()
+    by_program, by_pref = {}, {}
+    for p in people:
+        by_program[p['program']] = by_program.get(p['program'], 0) + 1
+        by_pref[p['pref']] = by_pref.get(p['pref'], 0) + 1
+    return jsonify({
+        "success": True, "min_days": min_days, "program": program or "All",
+        "total": len(people), "will_send": min(len(people), REENGAGE_MAX_PER_RUN), "cap": REENGAGE_MAX_PER_RUN,
+        "by_program": by_program, "by_preference": by_pref,
+        "volunteers_skipped": int(skipped['volunteers_skipped'] or 0),
+        "recently_contacted": int(skipped['recently_contacted'] or 0),
+        "can_send": bool(REENGAGE_SECRET),
+        "sample": [{"name": p['name'], "email": p['email'], "program": p['program'], "days": int(p['days_waiting'] or 0)} for p in people[:5]],
+    })
+
+@app.route('/api/admin/reengage/send', methods=['POST'])
+@api_wrapper
+def reengage_send():
+    data = request.get_json() or {}
+    if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
+    if not REENGAGE_SECRET:
+        return jsonify({"success": False, "error": "REENGAGE_SECRET is not set in Render, so the email links cannot be signed. Add it (any long random string) and redeploy."}), 400
+    min_days, program = _reengage_args(data)
+    with _reengage_lock:
+        if REENGAGE_STATUS["running"]:
+            return jsonify({"success": True, "already_running": True, "message": "A re-engagement run is already in progress."})
+        REENGAGE_STATUS.update(running=True, total=0, sent=0, failed=0, skipped=0,
+                               last_started=datetime.now(timezone.utc).isoformat(), last_message=None)
+    threading.Thread(target=_run_reengage_job, args=(min_days, program), daemon=True).start()
+    return jsonify({"success": True, "started": True, "message": "Sending re-engagement emails in the background."})
+
+@app.route('/api/admin/reengage/status', methods=['POST'])
+@api_wrapper
+def reengage_status():
+    data = request.get_json() or {}
+    if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
+    return jsonify({"success": True, **REENGAGE_STATUS})
+
+# --- The page a learner lands on from the email ---
+def _reengage_page(title, message, confirm_button=None, status=200):
+    form = ''
+    if confirm_button:
+        form = f'<form method="post"><button type="submit" style="margin-top:18px;padding:13px 26px;background:#091F40;color:#fff;border:none;border-radius:6px;font-size:16px;font-weight:bold;cursor:pointer;">{html_escape(confirm_button)}</button></form>'
+    html = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ALX PeerFinder</title></head>
+    <body style="margin:0;font-family:Arial,sans-serif;background:#f4f6f8;">
+    <div style="max-width:520px;margin:40px auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 4px 10px rgba(0,0,0,0.05);">
+      <div style="background:#091F40;padding:18px;text-align:center;"><span style="color:#fff;font-size:22px;font-weight:bold;">ALX PeerFinder</span></div>
+      <div style="padding:28px;color:#333;font-size:16px;line-height:1.6;"><h2 style="color:#091F40;margin-top:0;">{html_escape(title)}</h2>{message}{form}</div>
+    </div></body></html>"""
+    return Response(html, status=status, mimetype='text/html')
+
+_REENGAGE_COPY = {
+    'keep':   ("Keep looking?", "We'll keep your request in the queue exactly as it is and email you the moment we find a match.", "Yes, keep looking"),
+    'widen':  ("Match you with anyone, anywhere?", "We'll open your request to learners in any country, and try to match you right away.", "Yes, match me with anyone"),
+    'cancel': ("Cancel your request?", "We'll take you out of the queue. You can always register again later.", "Yes, cancel my request"),
+}
+
+def _reengage_load(cur, reg_id):
+    cur.execute("""select r.id::text as id, r.matched, r.inactive_at, r.match_preference::text as pref, p.code as program
+                   from registrations r join programs p on p.id = r.program_id where r.id = %s::uuid""", (reg_id,))
+    return cur.fetchone()
+
+@app.route('/api/reengage/<token>', methods=['GET', 'POST'])
+def reengage_action(token):
+    try:
+        parsed = parse_reengage_token(token)
+        if parsed is None:
+            return _reengage_page("This link isn't valid", "Please open the link directly from the email we sent you.", status=400)
+        if parsed == 'expired':
+            return _reengage_page("This link has expired", "You can check your status, or register again, in the PeerFinder app.", status=410)
+        reg_id, action = parsed
+
+        with db_tx() as cur:
+            row = _reengage_load(cur, reg_id)
+        if not row:
+            return _reengage_page("We couldn't find your request", "It may already have been matched, cancelled or removed. You can check your status in the PeerFinder app.", status=404)
+        if row['matched']:
+            return _reengage_page("You're already matched 🎉", "Good news: you have been matched. Check your email or the PeerFinder app (Check Status) for your partner's details.")
+        if row['inactive_at'] is not None:
+            if action == 'cancel': return _reengage_page("Already cancelled", "Your request was cancelled. You can register again any time in the PeerFinder app.")
+            return _reengage_page("This request was cancelled", "You cancelled this request earlier. Please register again in the PeerFinder app if you still want a partner.")
+
+        if request.method == 'GET':
+            title, text, button = _REENGAGE_COPY[action]
+            return _reengage_page(title, text, confirm_button=button)
+
+        # ---- POST: do it ----
+        if action == 'keep':
+            with db_tx(row['program']) as cur:
+                cur.execute("""update registrations set reengage_response = 'keep', reengage_responded_at = now()
+                               where id = %s::uuid and not matched and inactive_at is null""", (reg_id,))
+            return _reengage_page("Thanks, you're still in the queue", "We'll email you as soon as we find a match. We won't ask again for a while.")
+
+        if action == 'cancel':
+            with db_tx(row['program']) as cur:
+                cur.execute("""update registrations set inactive_at = now(), reengage_response = 'cancel', reengage_responded_at = now()
+                               where id = %s::uuid and not matched and inactive_at is null""", (reg_id,))
+            return _reengage_page("Request cancelled", "You're out of the queue. You can register again any time in the PeerFinder app.")
+
+        # widen -> Global, then try to match right away
+        notify_job = None
+        matched_now = False
+        with db_tx(row['program']) as cur:
+            cur_row = _reengage_load(cur, reg_id)
+            if not cur_row or cur_row['matched'] or cur_row['inactive_at'] is not None:
+                return _reengage_page("Nothing to change", "Your request has changed since this email was sent. Check your status in the PeerFinder app.")
+            cur.execute("""update registrations set match_preference = 'global', reengage_response = 'widen', reengage_responded_at = now()
+                           where id = %s::uuid""", (reg_id,))
+            df = load_working_set(cur, row['program'])
+            before = df.copy()
+            df, updated, gid, joined_existing = perform_matching(df, reg_id)
+            apply_changes(cur, before, df)
+            if updated:
+                matched_now = True
+                grp_df = get_group_df(cur, gid)
+                notify_job = (notify_group_match, (grp_df, gid, reg_id) if joined_existing else (grp_df, gid))
+        if notify_job: run_after_commit([notify_job])
+        if matched_now:
+            return _reengage_page("You've been matched! 🎉", "We opened your request to learners anywhere and found a match straight away. Check your email for your partner's details.")
+        return _reengage_page("Done: you're open to anyone", "We've opened your request to learners in any country. No match was available this second, but we'll email you the moment one is.")
+    except Exception:
+        logger.exception("reengage_action failed")
+        return _reengage_page("Something went wrong", "Please try the link again in a minute.", status=500)
+
 
 # --- FILE DOWNLOADS (same column layout as the old CSV files, so existing analysis scripts keep working) ---
 def _csv_response(df):
