@@ -107,6 +107,71 @@ const AdminPage = () => {
     });
   };
 
+  // Re-engagement emails: learners waiting 30+ days get "still looking? keep / match me anywhere / cancel"
+  const pollReengageStatus = () => {
+    const poll = async () => {
+      try {
+        const res = await axios.post(`${API_URL}/api/admin/reengage/status`, { password });
+        if (!res.data.running) {
+          setLoading(false);
+          handleResult(true, res.data.last_message || 'Re-engagement emails finished.');
+          return;
+        }
+      } catch (err) {
+        setLoading(false);
+        handleResult(false, err.response?.data?.error || err.message);
+        return;
+      }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 3000);
+  };
+
+  const initiateReengage = async () => {
+    const program = programFilter === 'All' ? null : programFilter;
+    setLoading(true);
+    try {
+      const res = await axios.post(`${API_URL}/api/admin/reengage/preview`, { password, program, min_days: 30 });
+      setLoading(false);
+      const p = res.data;
+      if (!p.can_send) {
+        setModal({ isOpen: true, type: 'result', title: 'Cannot send yet', isSuccess: false, action: null,
+          message: 'REENGAGE_SECRET is not set in Render. Add it (any long random string), redeploy, then try again.' });
+        return;
+      }
+      if (p.total === 0) {
+        setModal({ isOpen: true, type: 'result', title: 'Nobody to email', isSuccess: true, action: null,
+          message: `No learners${program ? ' in ' + program : ''} have been waiting 30+ days without a recent email.` +
+                   (p.recently_contacted ? `\n${p.recently_contacted} were emailed or replied recently.` : '') });
+        return;
+      }
+      const byProgram = Object.entries(p.by_program).map(([k, v]) => `${k}: ${v}`).join(', ');
+      const byPref = Object.entries(p.by_preference).map(([k, v]) => `${k}: ${v}`).join(', ');
+      setModal({
+        isOpen: true, type: 'confirm', title: 'Send Re-engagement Emails?',
+        message: `${p.will_send} learner(s)${program ? ' in ' + program : ''} waiting 30+ days will get a "Are you still looking?" email.\n\n` +
+                 `By program: ${byProgram}\nBy preference: ${byPref}\n\n` +
+                 `Not emailed: ${p.volunteers_skipped} volunteer(s), ${p.recently_contacted} contacted/replied recently.` +
+                 (p.total > p.cap ? `\n\nOnly the ${p.cap} longest-waiting go out this time; run it again for the rest.` : '') +
+                 `\n\nProceed?`,
+        action: async () => {
+          setModal({ ...modal, isOpen: false });
+          setLoading(true);
+          try {
+            await axios.post(`${API_URL}/api/admin/reengage/send`, { password, program, min_days: 30 });
+            pollReengageStatus();
+          } catch (err) {
+            setLoading(false);
+            handleResult(false, err.response?.data?.error || err.message);
+          }
+        }
+      });
+    } catch (err) {
+      setLoading(false);
+      handleResult(false, err.response?.data?.error || err.message);
+    }
+  };
+
   // Smart Nudge Engine
   const executeFeedbackNudge = () => {
     setModal({
@@ -195,7 +260,7 @@ const AdminPage = () => {
   const programLearners = data?.learners? data.learners.filter(l => programFilter === "All" || l.program === programFilter): [];
 
   const unpairedList = programLearners
-.filter(l =>!l.matched)
+.filter(l =>!l.matched &&!l.inactive)
 .filter(l => l.name.toLowerCase().includes(filterText.toLowerCase()) || l.email.toLowerCase().includes(filterText.toLowerCase()) || l.course?.toLowerCase().includes(filterText.toLowerCase()))
 .sort((a, b) => getDaysSince(b.timestamp) - getDaysSince(a.timestamp));
 
@@ -221,7 +286,7 @@ const AdminPage = () => {
     const courseName = l.course || 'Unknown';
     courses[courseName] = (courses[courseName] || 0) + 1;
     const ctry = l.country || 'Unknown'; countries[ctry] = (countries[ctry] || 0) + 1;
-    if (!l.matched) {
+    if (!l.matched &&!l.inactive) {
       const d = getDaysSince(l.timestamp);
       const bucket = d > 10? '10+': d.toString();
       daysUnpaired[bucket] = (daysUnpaired[bucket] || 0) + 1;
@@ -230,7 +295,7 @@ const AdminPage = () => {
 
   const totalInView = programLearners.length;
   const matchedInView = programLearners.filter(l => l.matched).length;
-  const pendingInView = totalInView - matchedInView;
+  const pendingInView = programLearners.filter(l =>!l.matched &&!l.inactive).length;
   const matchRate = totalInView > 0? ((matchedInView / totalInView) * 100).toFixed(1) + '%': '0.0%';
 
   return (
@@ -289,6 +354,12 @@ const AdminPage = () => {
                 >
                    Auto-Match Queue
  </button>
+ <button
+                  style={{...styles.btnPrimary, width: 'auto', background: '#FF9800', boxShadow: '0 4px 10px rgba(0,0,0,0.1)'}}
+                  onClick={initiateReengage}
+                >
+                   Re-engage 30+ days
+ </button>
  </div>
  <AnimatePresence>
                 {selectedIds.length >= 2 && (
@@ -302,7 +373,7 @@ const AdminPage = () => {
  <div style={styles.tableWrapper}>
  <table style={styles.table}>
  <thead>
- <tr><th>Select</th><th>Days</th><th>Name</th><th>Country</th><th>Time Zone</th><th>Program</th><th>Short Course</th><th>Request Type</th><th>Pref</th><th>Size/Cap</th><th>Actions</th></tr>
+ <tr><th>Select</th><th>Days</th><th>Name</th><th>Country</th><th>Time Zone</th><th>Program</th><th>Short Course</th><th>Request Type</th><th>Pref</th><th>Size/Cap</th><th>Re-engage</th><th>Actions</th></tr>
  </thead>
  <tbody>
                   {unpairedList.map(l => (
@@ -316,6 +387,7 @@ const AdminPage = () => {
  <td>{l.connection_type.toUpperCase()}</td>
  <td>{l.match_preference || 'N/A'}</td>
  <td>{l.connection_type === 'group'? l.group_size: l.connection_type === 'offer'? l.volunteer_capacity: '2'}</td>
+ <td><span style={styles.subText}>{l.reengage || '-'}</span></td>
  <td><button style={styles.btnSmall} onClick={() => initiateRandomPair(l.id, l.name)}>Random </button></td>
  </tr>
                   ))}
@@ -380,7 +452,7 @@ const AdminPage = () => {
  <div style={styles.modalOverlay}>
  <motion.div initial={{ y: 50, opacity: 0 }} animate={{ y: 0, opacity: 1 }} style={styles.modalContent}>
  <h2 style={{color: modal.isSuccess? 'green': colors.primary.berkeleyBlue}}>{modal.title}</h2>
- <p>{modal.message}</p>
+ <p style={{whiteSpace: 'pre-line'}}>{modal.message}</p>
  <div style={styles.modalActions}>
                 {modal.type === 'confirm'? (
  <>
