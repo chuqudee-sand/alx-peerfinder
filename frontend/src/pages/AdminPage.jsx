@@ -114,7 +114,8 @@ const AdminPage = () => {
         const res = await axios.post(`${API_URL}/api/admin/reengage/status`, { password });
         if (!res.data.running) {
           setLoading(false);
-          handleResult(true, res.data.last_message || 'Re-engagement emails finished.');
+          const nothingSent = res.data.failed > 0 && res.data.sent === 0;
+          handleResult(!nothingSent, res.data.last_message || 'Re-engagement emails finished.');
           return;
         }
       } catch (err) {
@@ -166,6 +167,23 @@ const AdminPage = () => {
           }
         }
       });
+    } catch (err) {
+      setLoading(false);
+      handleResult(false, err.response?.data?.error || err.message);
+    }
+  };
+
+  // Email health: asks Google about every program's Gmail login (sends nothing)
+  const checkEmailHealth = async () => {
+    setLoading(true);
+    try {
+      const res = await axios.post(`${API_URL}/api/admin/email-health`, { password });
+      setLoading(false);
+      const rows = res.data.results || [];
+      const bad = rows.filter(r => r.status !== 'OK').length;
+      const lines = rows.map(r => `${r.status === 'OK' ? 'OK    ' : 'FAIL  '}${r.program} (${r.sender})${r.status === 'OK' ? '' : '\n      ' + r.status + ': ' + r.detail}`).join('\n');
+      setModal({ isOpen: true, type: 'result', title: bad ? `${bad} email login(s) need fixing` : 'All email logins are working',
+        isSuccess: bad === 0, action: null, message: lines });
     } catch (err) {
       setLoading(false);
       handleResult(false, err.response?.data?.error || err.message);
@@ -314,6 +332,7 @@ const AdminPage = () => {
  <button onClick={downloadFeedback} style={{...styles.btnSecondary, background: colors.accent.danger, color:'white'}}>Tool Feedback</button>
  <button onClick={downloadSessionFeedback} style={{...styles.btnSecondary, background: colors.accent.lime, color: colors.text.hi}}>Session Ratings</button>
  <button onClick={downloadUnpairReasons} style={{...styles.btnSecondary, background: '#FF9800', color: 'white'}}>Disconnects</button>
+ <button onClick={checkEmailHealth} style={{...styles.btnSecondary, background: '#6c5ce7', color: 'white'}}>Email Health</button>
  </div>
  </div>
 
