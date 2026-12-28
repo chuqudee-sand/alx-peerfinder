@@ -120,16 +120,29 @@ def api_wrapper(f):
             return jsonify({"success": False, "error": f"Server Error: {str(e)}"}), 500
     return wrapper
 
+LAST_EMAIL_ERROR = {}   # program -> reason for the most recent failed send (shown in the admin result message)
+
+def _note_email_error(program_name, where, e):
+    msg = f"{where}: {type(e).__name__}: {str(e)[:220]}"
+    LAST_EMAIL_ERROR[program_name] = msg
+    logger.error(f"Email failure [{program_name}] {msg}")
+
 def get_gmail_service(program_name):
     # Fallback to AiCE if something goes wrong
     if not program_name or program_name not in PROGRAM_CREDENTIALS: program_name = 'AiCE'
     config = PROGRAM_CREDENTIALS[program_name]
+    if not config['token']:
+        LAST_EMAIL_ERROR[program_name] = "the Gmail token variable is missing in Render, or is not valid JSON"
+        logger.error(f"Email failure [{program_name}] {LAST_EMAIL_ERROR[program_name]}")
+        return None, None
     try:
         creds = Credentials.from_authorized_user_info(config['token'], SCOPES)
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token: creds.refresh(Request())
         return build('gmail', 'v1', credentials=creds), config['email']
-    except Exception: return None, None
+    except Exception as e:
+        _note_email_error(program_name, 'Gmail login', e)
+        return None, None
 
 def send_email(to, subject, body, program_name, is_html=True):
     try:
@@ -153,8 +166,11 @@ def send_email(to, subject, body, program_name, is_html=True):
         else: message.attach(MIMEText(body, 'plain'))
         raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
         service.users().messages().send(userId='me', body={'raw': raw}).execute()
+        LAST_EMAIL_ERROR.pop(program_name if program_name in PROGRAM_CREDENTIALS else 'AiCE', None)
         return True
-    except Exception: return False
+    except Exception as e:
+        _note_email_error(program_name, 'Gmail send', e)
+        return False
 
 def notify_group_match(df, group_id, new_member_id=None):
     """
@@ -845,7 +861,7 @@ def record_no_show(cur, reporter_email, ghoster_email, source_ref):
 
 @app.route('/', methods=['GET'])
 @api_wrapper
-def health(): return jsonify({"status": "active", "version": "CA_Modular_SmartVacuum_v4_reengage"})
+def health(): return jsonify({"status": "active", "version": "CA_Modular_SmartVacuum_v4_reengage_diag"})
 
 def _int_or(v, default):
     try: return int(float(str(v).strip()))
@@ -1140,6 +1156,36 @@ def auto_match_queue_status():
     data = request.get_json()
     if data.get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
     return jsonify({"success": True, **AUTO_MATCH_STATUS})
+
+@app.route('/api/admin/email-health', methods=['POST'])
+@api_wrapper
+def email_health():
+    """Checks each program's Gmail login by asking Google for a fresh access token. Sends NO email and shows NO secrets."""
+    if (request.get_json() or {}).get('password') != ADMIN_PASSWORD: return jsonify({"error": "Unauthorized"}), 401
+    results, by_token = [], {}
+    for prog, cfg in PROGRAM_CREDENTIALS.items():
+        tok = cfg['token']
+        row = {"program": prog, "sender": cfg['email'], "status": "OK", "detail": ""}
+        if not tok:
+            row.update(status="MISSING", detail="The token variable is missing in Render, or its value is not valid JSON.")
+        else:
+            missing = [k for k in ('client_id', 'client_secret', 'refresh_token') if not tok.get(k)]
+            if missing:
+                row.update(status="BROKEN", detail="The token is missing: " + ", ".join(missing))
+            else:
+                key = tok.get('refresh_token')
+                if key in by_token:
+                    row.update(by_token[key]); row["detail"] = (row["detail"] + " (same token as " + by_token[key]["_first"] + ")").strip()
+                else:
+                    try:
+                        creds = Credentials.from_authorized_user_info(tok, SCOPES)
+                        creds.refresh(Request())
+                        row["detail"] = "Google accepted the token."
+                    except Exception as e:
+                        row.update(status="FAILED", detail=f"{type(e).__name__}: {str(e)[:220]}")
+                    by_token[key] = {"status": row["status"], "detail": row["detail"], "_first": prog}
+        results.append({k: v for k, v in row.items() if not k.startswith('_')})
+    return jsonify({"success": True, "results": results})
 
 # --- UNPAIRING LOGIC ---
 @app.route('/api/leave-group', methods=['POST'])
@@ -1637,8 +1683,9 @@ def _run_reengage_job(min_days, program):
         msg = f"Re-engagement emails: {sent} sent"
         if skipped: msg += f", {skipped} skipped (matched or cancelled meanwhile)"
         if failed:
-            msg += f", {failed} FAILED to send (" + ", ".join(f"{k}: {v}" for k, v in sorted(failed_programs.items())) + \
-                   "). A failed program usually means that program's Gmail token is missing or expired; those learners were not marked as emailed, so you can retry."
+            msg += f", {failed} FAILED to send (" + ", ".join(f"{k}: {v}" for k, v in sorted(failed_programs.items())) + "). "
+            msg += " ".join(f"[{k}] {LAST_EMAIL_ERROR.get(k, 'no error recorded')}." for k in sorted(failed_programs))
+            msg += " Those learners were not marked as emailed, so you can retry."
         msg += "."
         REENGAGE_STATUS.update(running=False, last_finished=datetime.now(timezone.utc).isoformat(), last_message=msg)
     except Exception as e:
